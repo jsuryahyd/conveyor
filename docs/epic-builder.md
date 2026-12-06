@@ -59,7 +59,7 @@ Every epic label has one meaning per prefix, so a filter never mixes them:
 | `epic:` | belongs to the epic with this name | `epic:os-4` |
 | `epic_stage:` | the root's current stage | `epic_stage:build` |
 | `epic_kind:` | what sort of step a child is | `epic_kind:grilling` |
-| `epic_planner:`, `epic_gate:` | root settings | `epic_planner:wayfinder`, `epic_gate:off` |
+| `playbook:`, `epic_gate:` | root settings | `playbook:wayfinder`, `epic_gate:off` |
 
 **What a kind is.** A kind says what sort of work a child task is, so Conveyor and the agent know how to run it and when it counts as finished. There are four:
 
@@ -91,7 +91,7 @@ Conveyor speaks this one vocabulary. A **planner adapter** maps a planning skill
 | AFK ticket (research, build) | runs with no human |
 | resolution, close, pointer on the map | status block summary, task `done`, one line appended to the map's Decisions so far |
 
-An adapter is one markdown file, `skills/epic/planners/<name>.md`, holding this table as commands. The root picks a planner with `epic_planner:<name>` (default `wayfinder`). Another skill, such as a spec-kit style planner or your own grilling skill, needs only a new file. No Go changes.
+An adapter is one markdown file, `skills/epic/planners/<name>.md`, holding this table as commands. The root picks a planner with `playbook:<name>` (none or `default` means `wayfinder`); a planner is a playbook, and any task, epic or not, can carry the label (no label: `default`, architect, implement, review). Shipped: `default`, `wayfinder`, `superpowers`, `pstack`, `impeccable`. The names are constants in `internal/playbook`; a new planner is a new file there plus one name in that list, and the UI picker lists them through `ListPlaybooks`.
 
 ### 2.2 The loop
 
@@ -130,7 +130,7 @@ An **epic flow** is one attempt to finish the epic. It is not a task and is not 
 
 The skill ships in this repo at `skills/epic/`. Installing the Conveyor plugin (Apps page, `conveyor plugin install`) copies it to `~/.claude/skills/conveyor/skills/epic/`, and "uninstall" removes it. Every epic run and every child run loads it (the brief names it).
 
-Tasks remember nothing between runs. The skill makes them seem to: **every run starts from `conveyor epic status KEY --json`**, which assembles flow, tasks, PRs, AC coverage and the recent audit tail from the DB. That status is the state. The workspace's STATE.md is only a scratchpad.
+Tasks remember nothing between runs. The skill makes them seem to: **every root run starts from `conveyor epic status KEY --json`** (a child run skips it and `epic check` unless its task asks, and leads its summary with the answer to the latest human comment), which assembles flow, tasks, PRs, AC coverage and the recent audit tail from the DB. That status is the state. The workspace's STATE.md is only a scratchpad.
 
 Checklist, run at the start and before the status block (`conveyor epic check KEY` does the mechanical items and prints what fails):
 
@@ -158,7 +158,7 @@ Checklist, run at the start and before the status block (`conveyor epic check KE
 - R3. After `chart`, the epic waits in `needs_you` for approval unless it has `epic_gate:off`. Approval starts a flow and moves the epic to `decide`. Nothing after that needs the human, except HITL tickets, stuck agents, and merging.
 - R4. No agent merges a PR. The `epic` skill says so, and the PreToolUse hook denies `gh pr merge` in runs of epic tasks.
 - R5. Children carry `epic:<name>`, `epic_kind:<kind>` and `repo:*`. Build tickets carry their AC ids and a link to the spec, and are told to work test-first.
-- R6. While any child is running or in `todo`, the epic does not run. When the last open child settles, the epic is requeued with a system comment that names its stage.
+- R6. While any child is running or in `todo`, the epic does not run. When the last open child settles, the epic is requeued with a system comment that names its stage. A pending human comment is the exception: it launches the epic at once, so a question is not held until the children settle.
 
 **Flows**
 - R7. `epic_flows` records attempts. Only one flow per epic is active. `conveyor epic flows|status|restart` work on flows. Only the human restarts a flow. The flow id never appears on the board or the cards.
@@ -237,10 +237,10 @@ ALTER TABLE automations ADD COLUMN flow_id INTEGER REFERENCES epic_flows(id) ON 
 ## 8. Epic agent, skill and brief
 
 - **Agent** `epic-builder`, seeded into `~/.claude/agents` by `plugin install` (no UI). The prompt is short: "You run an epic. Load the `epic` skill and follow it." Stage logic lives in the skill, so it can change without a Go release.
-- **Skill files**: `skills/epic/SKILL.md` (loop, gate, checklist, no-merge rule, commands), `skills/epic/planners/wayfinder.md` (§2.1 table as commands). They are embedded with `go:embed` and written by `Plugin("claude", "install")` into the plugin next to the hooks. `status` reports the skill too.
+- **Skill files**: `skills/epic/SKILL.md` (loop, gate, checklist, no-merge rule, commands), `skills/epic/planners/*.md`, one per playbook (`wayfinder` holds the §2.1 table as commands). They are embedded with `go:embed` and written by `Plugin("claude", "install")` into the plugin next to the hooks. `status` reports the skill too.
 - **Brief** (`internal/brief`):
   - a `Labels:` line,
-  - for epic members: `Epic <name> (root <ROOTKEY>), stage <s>, flow <n>. Load the epic skill and run conveyor epic status <ROOTKEY> first.`,
+  - for epic members: `Epic <name> (root <ROOTKEY>), stage <s>, flow <n>.` then, for the root, `Load the epic skill and run conveyor epic status <ROOTKEY> first.`; for a child, `Do your step by the Kind rule (the epic skill is optional for a child), and skip conveyor epic status and epic check unless the task asks...`,
   - for `epic_kind:*`: the one-line rule for that kind (§2.1),
   - for `skill:*` labels: `Load these skills before starting: a, b.`,
   - update the golden test.
@@ -283,7 +283,7 @@ At most one pending check exists per task. Scheduling replaces the old one by `(
 
 **Cleanup:** when a task goes to `done` or `cancelled`, the store's status change deletes its automations. When the flow ends, `ON DELETE CASCADE` and an explicit delete do the same. Nothing lives in memory, so there is nothing to leak.
 
-**The check** (`internal/gh`): `gh api .../pulls/{n}/reviews`, `.../pulls/{n}/comments` and a GraphQL `reviewThreads(isResolved)` call, under a 30 s context. It keeps reviews, inline comments and conversation comments newer than their own watermark (`seen_review_id`, `seen_inline_id`, `seen_comment_id`: GitHub numbers each type in a separate id range), not starting with `ai agent:`, and not on resolved threads. If any are left, it posts one system comment (`PR review on <url>:` then `> file:line` and the body for each) and requeues through the existing comment path, so the debounce applies. It updates `review`, `checks`, `unresolved` and the watermark on `epic_flow_prs`. The existing 60 s `pollPRs` (PR open/merged state) stays as it is.
+**The check** (`internal/gh`): `gh api .../pulls/{n}/reviews`, `.../pulls/{n}/comments` and a GraphQL `reviewThreads(isResolved)` call, under a 30 s context. It keeps reviews, inline comments and conversation comments newer than their own watermark (`seen_review_id`, `seen_inline_id`, `seen_comment_id`: GitHub numbers each type in a separate id range), not starting with `ai agent:`, and not on resolved threads. The first comment of an unresolved thread whose last comment is not an `ai agent:` reply is kept even when older than the watermark (`, still unresolved` in its header), so it comes back on every check until the agent replies or the thread is resolved. If any are left, it posts one system comment (`PR review on <url>:` then `> file:line` and the body for each) and requeues through the existing comment path, so the debounce applies. It updates `review`, `checks`, `unresolved` and the watermark on `epic_flow_prs`. The existing 60 s `pollPRs` (PR open/merged state) stays as it is.
 
 **Tests:** a fake `gh` returning reviews. One check posts one comment; a second posts nothing. The backoff schedules the next step. A done task leaves no automations. The dispatcher fires a `run_at` automation once.
 

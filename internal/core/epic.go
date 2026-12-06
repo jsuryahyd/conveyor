@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/JayaSuryaOolio/conveyor/internal/harness"
 	"github.com/JayaSuryaOolio/conveyor/internal/store"
 )
 
@@ -175,7 +176,7 @@ func (s *Service) epicTask(t store.Task) (EpicTask, error) {
 	if t.Agent != nil {
 		et.Agent = *t.Agent
 	}
-	b, err := store.OpenBlockers(s.DB, t.ID)
+	b, err := harness.OpenBlockers(s.DB, t)
 	et.Blockers = b
 	if et.Blockers == nil {
 		et.Blockers = []string{}

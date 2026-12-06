@@ -8,13 +8,13 @@ import (
 
 const runCols = `id, task_id, kind, mode, bg_id, session_id, status, prompt, block_status,
  summary, state, next, criteria, final_message, tokens_in, tokens_out, cache_read, cache_write,
- ctx_peak, api_calls, hook_denials, rereads, dup_bash, big_results, error, started_at, ended_at, runner`
+ ctx_peak, api_calls, hook_denials, rereads, dup_bash, big_results, tool_failures, error, started_at, ended_at, runner, model`
 
 func scanRun(r interface{ Scan(...any) error }) (Run, error) {
 	var x Run
 	err := r.Scan(&x.ID, &x.TaskID, &x.Kind, &x.Mode, &x.BgID, &x.SessionID, &x.Status, &x.Prompt, &x.BlockStatus,
 		&x.Summary, &x.State, &x.Next, &x.Criteria, &x.FinalMessage, &x.TokensIn, &x.TokensOut, &x.CacheRead, &x.CacheWrite,
-		&x.CtxPeak, &x.APICalls, &x.HookDenials, &x.Rereads, &x.DupBash, &x.BigResults, &x.Error, &x.StartedAt, &x.EndedAt, &x.Runner)
+		&x.CtxPeak, &x.APICalls, &x.HookDenials, &x.Rereads, &x.DupBash, &x.BigResults, &x.ToolFailures, &x.Error, &x.StartedAt, &x.EndedAt, &x.Runner, &x.Model)
 	return x, err
 }
 
@@ -40,8 +40,8 @@ func CreateRun(db *sql.DB, r Run) (Run, error) {
 	if r.StartedAt == "" {
 		r.StartedAt = now()
 	}
-	res, err := db.Exec(`INSERT INTO runs (task_id, kind, mode, bg_id, session_id, status, prompt, started_at, runner) VALUES (?,?,?,?,?,?,?,?,?)`,
-		r.TaskID, r.Kind, r.Mode, r.BgID, r.SessionID, r.Status, r.Prompt, r.StartedAt, r.Runner)
+	res, err := db.Exec(`INSERT INTO runs (task_id, kind, mode, bg_id, session_id, status, prompt, started_at, runner, model) VALUES (?,?,?,?,?,?,?,?,?,?)`,
+		r.TaskID, r.Kind, r.Mode, r.BgID, r.SessionID, r.Status, r.Prompt, r.StartedAt, r.Runner, r.Model)
 	if err != nil {
 		return Run{}, fmt.Errorf("create run: %w", err)
 	}
@@ -62,10 +62,10 @@ func GetRun(db *sql.DB, id int64) (Run, error) {
 func UpdateRun(db *sql.DB, r Run) error {
 	res, err := db.Exec(`UPDATE runs SET bg_id=?, session_id=?, status=?, prompt=?, block_status=?, summary=?, state=?, next=?,
  criteria=?, final_message=?, tokens_in=?, tokens_out=?, cache_read=?, cache_write=?, ctx_peak=?, api_calls=?,
- hook_denials=?, rereads=?, dup_bash=?, big_results=?, error=?, ended_at=? WHERE id=?`,
+ hook_denials=?, rereads=?, dup_bash=?, big_results=?, tool_failures=?, error=?, ended_at=? WHERE id=?`,
 		r.BgID, r.SessionID, r.Status, r.Prompt, r.BlockStatus, r.Summary, r.State, r.Next,
 		r.Criteria, r.FinalMessage, r.TokensIn, r.TokensOut, r.CacheRead, r.CacheWrite, r.CtxPeak, r.APICalls,
-		r.HookDenials, r.Rereads, r.DupBash, r.BigResults, r.Error, r.EndedAt, r.ID)
+		r.HookDenials, r.Rereads, r.DupBash, r.BigResults, r.ToolFailures, r.Error, r.EndedAt, r.ID)
 	if err != nil {
 		return fmt.Errorf("update run %d: %w", r.ID, err)
 	}
@@ -121,3 +121,6 @@ func LatestRuns(db *sql.DB) (map[int64]Run, error) {
 	}
 	return out, nil
 }
+
+// AllRuns returns every run, oldest first.
+func AllRuns(db *sql.DB) ([]Run, error) { return queryRuns(db, `1=1 ORDER BY id`) }

@@ -67,7 +67,8 @@ CREATE TABLE IF NOT EXISTS runs (
   error TEXT,
   started_at TEXT NOT NULL,
   ended_at TEXT,
-  runner TEXT NOT NULL DEFAULT ''
+  runner TEXT NOT NULL DEFAULT '',
+  model TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_runs_task ON runs(task_id);
 CREATE INDEX IF NOT EXISTS idx_runs_session ON runs(session_id);
@@ -194,6 +195,7 @@ CREATE TABLE IF NOT EXISTS decisions (
   author TEXT NOT NULL,
   disputed_by TEXT NOT NULL DEFAULT '',
   dispute TEXT NOT NULL DEFAULT '',
+  kind TEXT NOT NULL DEFAULT 'decision',
   created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 CREATE INDEX IF NOT EXISTS idx_decisions_task ON decisions(task_id);
@@ -210,6 +212,15 @@ CREATE TABLE IF NOT EXISTS connectors (
   disabled INTEGER NOT NULL DEFAULT 0,
   settings TEXT NOT NULL DEFAULT '{}'
 );
+
+-- ui_intents is the CLI-to-app channel (docs/ui-control-spec.md §2): the CLI inserts, the app consumes.
+CREATE TABLE IF NOT EXISTS ui_intents (
+  id INTEGER PRIMARY KEY,
+  verb TEXT NOT NULL,
+  args TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  consumed_at TEXT
+);
 `
 
 // Migrate drops the v1 tables and creates the v2 schema if missing. Later
@@ -223,6 +234,11 @@ func Migrate(db *sql.DB) error {
 	}
 	if _, err := db.Exec(schema); err != nil {
 		return fmt.Errorf("migrate: %w", err)
+	}
+	// Seed reserved labels; NOCASE matching also lower-cases an older custom spelling.
+	if _, err := db.Exec(`INSERT OR IGNORE INTO labels (name) VALUES ('approved'),('archived');
+UPDATE labels SET name=lower(name) WHERE name IN ('approved','archived')`); err != nil {
+		return fmt.Errorf("seed reserved labels: %w", err)
 	}
 	if _, err := db.Exec(`DELETE FROM task_links WHERE kind='duplicates'`); err != nil {
 		return fmt.Errorf("drop duplicates links: %w", err)
@@ -248,6 +264,9 @@ func Migrate(db *sql.DB) error {
 	if err := migrateSplitPRWatermark(db); err != nil {
 		return err
 	}
+	if err := migrateAddDecisionKind(db); err != nil {
+		return err
+	}
 	if err := migrateAddTaskCreatedBy(db); err != nil {
 		return err
 	}
@@ -257,16 +276,34 @@ func Migrate(db *sql.DB) error {
 	if err := migrateAddRepoSetupScript(db); err != nil {
 		return err
 	}
+	if err := migrateAddRepoCheckCommand(db); err != nil {
+		return err
+	}
 	if err := migrateAddCommentSource(db); err != nil {
 		return err
 	}
 	if err := migrateAddCommentEdits(db); err != nil {
 		return err
 	}
+	if err := migrateAddTaskDescriptionEdits(db); err != nil {
+		return err
+	}
+	if err := migrateAddTaskDeletedAt(db); err != nil {
+		return err
+	}
+	if err := migrateAddCommentReply(db); err != nil {
+		return err
+	}
 	if err := migrateAddRunWaste(db); err != nil {
 		return err
 	}
 	if err := migrateAddRunRunner(db); err != nil {
+		return err
+	}
+	if err := migrateAddRunModel(db); err != nil {
+		return err
+	}
+	if err := migrateAddRunToolFailures(db); err != nil {
 		return err
 	}
 	if err := migrateTerminalTemplate(db); err != nil {
@@ -339,6 +376,20 @@ func migrateAddRepoSetupScript(db *sql.DB) error {
 	return nil
 }
 
+// migrateAddRepoCheckCommand adds repos.check_command; existing repos get none (keyword fallback).
+func migrateAddRepoCheckCommand(db *sql.DB) error {
+	var n int
+	if err := db.QueryRow(`SELECT count(*) FROM pragma_table_info('repos') WHERE name='check_command'`).Scan(&n); err != nil {
+		return fmt.Errorf("check repos.check_command: %w", err)
+	}
+	if n == 0 {
+		if _, err := db.Exec(`ALTER TABLE repos ADD COLUMN check_command TEXT NOT NULL DEFAULT ''`); err != nil {
+			return fmt.Errorf("add repos.check_command: %w", err)
+		}
+	}
+	return nil
+}
+
 // migrateAddCommentSendNow adds comments.send_now (a queued comment released past the debounce).
 func migrateAddCommentSendNow(db *sql.DB) error {
 	var n int
@@ -367,6 +418,20 @@ func migrateAddCommentSource(db *sql.DB) error {
 	return nil
 }
 
+// migrateAddTaskDeletedAt adds tasks.deleted_at (CV-206): DeleteTasks soft-deletes so keys are never reused.
+func migrateAddTaskDeletedAt(db *sql.DB) error {
+	var n int
+	if err := db.QueryRow(`SELECT count(*) FROM pragma_table_info('tasks') WHERE name='deleted_at'`).Scan(&n); err != nil {
+		return fmt.Errorf("check tasks.deleted_at: %w", err)
+	}
+	if n == 0 {
+		if _, err := db.Exec(`ALTER TABLE tasks ADD COLUMN deleted_at TEXT`); err != nil {
+			return fmt.Errorf("add tasks.deleted_at: %w", err)
+		}
+	}
+	return nil
+}
+
 // migrateAddCommentEdits adds comments.edits (JSON list of replaced versions; "" = never edited).
 func migrateAddCommentEdits(db *sql.DB) error {
 	var n int
@@ -376,6 +441,37 @@ func migrateAddCommentEdits(db *sql.DB) error {
 	if n == 0 {
 		if _, err := db.Exec(`ALTER TABLE comments ADD COLUMN edits TEXT NOT NULL DEFAULT ''`); err != nil {
 			return fmt.Errorf("add comments.edits: %w", err)
+		}
+	}
+	return nil
+}
+
+// migrateAddTaskDescriptionEdits adds tasks.description_edits (JSON list of replaced descriptions; "" = never edited).
+func migrateAddTaskDescriptionEdits(db *sql.DB) error {
+	var n int
+	if err := db.QueryRow(`SELECT count(*) FROM pragma_table_info('tasks') WHERE name='description_edits'`).Scan(&n); err != nil {
+		return fmt.Errorf("check tasks.description_edits: %w", err)
+	}
+	if n == 0 {
+		if _, err := db.Exec(`ALTER TABLE tasks ADD COLUMN description_edits TEXT NOT NULL DEFAULT ''`); err != nil {
+			return fmt.Errorf("add tasks.description_edits: %w", err)
+		}
+	}
+	return nil
+}
+
+// migrateAddCommentReply adds comments.wants_reply (a task message sent with --reply) and
+// comments.replied_at (when the reply went back to the sender; NULL = not yet).
+func migrateAddCommentReply(db *sql.DB) error {
+	for col, def := range map[string]string{"wants_reply": "INTEGER NOT NULL DEFAULT 0", "replied_at": "TEXT"} {
+		var n int
+		if err := db.QueryRow(`SELECT count(*) FROM pragma_table_info('comments') WHERE name=?`, col).Scan(&n); err != nil {
+			return fmt.Errorf("check comments.%s: %w", col, err)
+		}
+		if n == 0 {
+			if _, err := db.Exec(`ALTER TABLE comments ADD COLUMN ` + col + ` ` + def); err != nil {
+				return fmt.Errorf("add comments.%s: %w", col, err)
+			}
 		}
 	}
 	return nil
@@ -418,6 +514,34 @@ func migrateAddRunRunner(db *sql.DB) error {
 	if n == 0 {
 		if _, err := db.Exec(`ALTER TABLE runs ADD COLUMN runner TEXT NOT NULL DEFAULT ''`); err != nil {
 			return fmt.Errorf("add runs.runner: %w", err)
+		}
+	}
+	return nil
+}
+
+// migrateAddRunModel adds runs.model; older runs read "" (model unknown).
+func migrateAddRunModel(db *sql.DB) error {
+	var n int
+	if err := db.QueryRow(`SELECT count(*) FROM pragma_table_info('runs') WHERE name='model'`).Scan(&n); err != nil {
+		return fmt.Errorf("check runs.model: %w", err)
+	}
+	if n == 0 {
+		if _, err := db.Exec(`ALTER TABLE runs ADD COLUMN model TEXT NOT NULL DEFAULT ''`); err != nil {
+			return fmt.Errorf("add runs.model: %w", err)
+		}
+	}
+	return nil
+}
+
+// migrateAddRunToolFailures adds runs.tool_failures; older runs read "" (not recorded).
+func migrateAddRunToolFailures(db *sql.DB) error {
+	var n int
+	if err := db.QueryRow(`SELECT count(*) FROM pragma_table_info('runs') WHERE name='tool_failures'`).Scan(&n); err != nil {
+		return fmt.Errorf("check runs.tool_failures: %w", err)
+	}
+	if n == 0 {
+		if _, err := db.Exec(`ALTER TABLE runs ADD COLUMN tool_failures TEXT NOT NULL DEFAULT ''`); err != nil {
+			return fmt.Errorf("add runs.tool_failures: %w", err)
 		}
 	}
 	return nil
@@ -490,6 +614,20 @@ func migrateAddPRReported(db *sql.DB) error {
 	if n == 0 {
 		if _, err := db.Exec(`ALTER TABLE pr_reviews ADD COLUMN reported TEXT NOT NULL DEFAULT ''`); err != nil {
 			return fmt.Errorf("add pr_reviews.reported: %w", err)
+		}
+	}
+	return nil
+}
+
+// migrateAddDecisionKind adds decisions.kind ('decision' | 'finding', CV-213).
+func migrateAddDecisionKind(db *sql.DB) error {
+	var n int
+	if err := db.QueryRow(`SELECT count(*) FROM pragma_table_info('decisions') WHERE name='kind'`).Scan(&n); err != nil {
+		return fmt.Errorf("check decisions.kind: %w", err)
+	}
+	if n == 0 {
+		if _, err := db.Exec(`ALTER TABLE decisions ADD COLUMN kind TEXT NOT NULL DEFAULT 'decision'`); err != nil {
+			return fmt.Errorf("add decisions.kind: %w", err)
 		}
 	}
 	return nil

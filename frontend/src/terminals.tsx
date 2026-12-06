@@ -90,6 +90,8 @@ export default function TermDock({k, added}: {k: string; added?: ui.TermInfo}) {
         setActive(added.id)
         setOpen(true)
     }, [added])
+    // No tabs left: collapse to the header (and drop maximize). Derived from state so overlapping closes and a racing `added` stay correct.
+    useEffect(() => { if (!tabs.length) { setOpen(false); setMax(false) } }, [tabs])
     const close = (id: string) => TermClose(k, id).catch(errMsg).then(() => {
         setTabs(t => {
             const rest = t.filter(x => x.id !== id)

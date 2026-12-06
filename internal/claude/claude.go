@@ -33,6 +33,7 @@ type LaunchSpec struct {
 	Model, Agent string // optional
 	MCPConfig    string // optional; set if <Cwd>/.mcp.json exists (caller decides)
 	Bypass       bool   // true for auto runs
+	Chrome       bool   // --chrome: claude-in-chrome browser tools (test:browser label); a resume must pass it again
 }
 
 // Args returns argv after "claude", with the prompt before --add-dir (the flag is variadic).
@@ -42,6 +43,9 @@ func (s LaunchSpec) Args() []string {
 		a = append(a, "--permission-mode", "bypassPermissions")
 	}
 	a = append(a, "--strict-mcp-config")
+	if s.Chrome {
+		a = append(a, "--chrome")
+	}
 	if s.MCPConfig != "" {
 		a = append(a, "--mcp-config", s.MCPConfig)
 	}
@@ -104,11 +108,15 @@ func Launch(ctx context.Context, s LaunchSpec) (string, error) {
 }
 
 // Resume stops bgID (errors ignored) then resumes sessionID with --bg --resume and --settings (Claude may not carry the hooks over)
-// and addDirs again: a resumed session forgets its --add-dir dirs, and the settings block writes outside the working directories.
+// and addDirs and --chrome again: a resumed session forgets its --add-dir dirs and its browser tools, and the settings block writes outside the working directories.
 // It returns the printed bg id, or X if the output says "started a copy as X".
-func Resume(ctx context.Context, cwd, bgID, sessionID, settingsPath, prompt string, addDirs []string) (string, error) {
+func Resume(ctx context.Context, cwd, bgID, sessionID, settingsPath, prompt string, addDirs []string, chrome bool) (string, error) {
 	_ = Stop(ctx, bgID)
-	args := []string{"--bg", "--resume", sessionID, "--settings", settingsPath, prompt}
+	args := []string{"--bg", "--resume", sessionID, "--settings", settingsPath}
+	if chrome { // a resumed session drops --chrome; verified with ToolSearch on claude 2.1.333
+		args = append(args, "--chrome")
+	}
+	args = append(args, prompt)
 	if len(addDirs) > 0 { // after the prompt: the flag is variadic
 		args = append(append(args, "--add-dir"), addDirs...)
 	}
@@ -225,7 +233,7 @@ func WriteSettings(home, conveyorBin string) (string, error) {
 }
 
 // writeScope confines Claude's Edit/Write/NotebookEdit tools to the session's working directories (cwd and
-// --add-dir: the task's worktrees) in every permission mode, bypass included, plus the temp dirs (the
+// --add-dir: the task's worktrees and its workspace dir) in every permission mode, bypass included, plus the temp dirs (the
 // scratchpad lives in /tmp) and ~/.claude's memory and plans. Claude Code (2.1.314+) enforces it and
 // tells the agent which dirs are allowed; older versions ignore the key. Bash writes are not covered.
 func writeScope() map[string]any {

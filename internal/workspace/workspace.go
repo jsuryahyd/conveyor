@@ -172,6 +172,12 @@ func OtherPaths(task store.Task) []string {
 	return out
 }
 
+// AddDirs returns the --add-dir list for a task's sessions: the other worktrees and the task's
+// workspace dir, so Write/Edit can reach BRIEF.md's folder (STATE.md, approach.html).
+func AddDirs(home string, task store.Task) []string {
+	return append(OtherPaths(task), Dir(home, task.Key))
+}
+
 // KeyFromCwd returns the task key if cwd is inside <home>/workspaces/<KEY>/..., else "".
 func KeyFromCwd(home, cwd string) string {
 	rel, err := filepath.Rel(realPath(filepath.Join(home, "workspaces")), realPath(cwd))
@@ -182,7 +188,8 @@ func KeyFromCwd(home, cwd string) string {
 }
 
 // Remove runs `git worktree remove` for each worktree, without --force unless force is set.
-// The workspace folder is removed only when every worktree is gone. Dirty worktrees return ErrDirty.
+// Once every worktree is gone, the workspace folder is cleared (BRIEF.md and what agents wrote there)
+// except attachments/, which the thread's images link to. Dirty worktrees return ErrDirty.
 func Remove(db *sql.DB, home string, task store.Task, force bool) error {
 	if !force { // check all first so a dirty repo doesn't leave a half-removed workspace
 		for _, tr := range task.Repos {
@@ -223,6 +230,62 @@ func Remove(db *sql.DB, home string, task store.Task, force bool) error {
 			return err
 		}
 	}
-	os.Remove(Dir(home, task.Key)) // only succeeds when empty
+	ws := Dir(home, task.Key)
+	entries, _ := os.ReadDir(ws)
+	for _, e := range entries {
+		if e.Name() != "attachments" {
+			if err := os.RemoveAll(filepath.Join(ws, e.Name())); err != nil {
+				return err
+			}
+		}
+	}
+	os.Remove(ws) // only succeeds when empty (no attachments)
 	return nil
+}
+
+// Sync deletes the workspace folder (attachments included) of every soft-deleted task. It reads the
+// folder, not the DB, since soft-delete drops task_repos. A folder with a dirty worktree is kept
+// whole and counted, so a later Sync retries it.
+func Sync(db *sql.DB, home string) (kept int, err error) {
+	keys, err := store.DeletedTaskKeys(db)
+	if err != nil {
+		return 0, err
+	}
+	for _, key := range keys {
+		if err := removeDir(Dir(home, key)); err != nil {
+			log.Printf("sync %s: keep workspace: %v", key, err)
+			kept++
+		}
+	}
+	return kept, nil
+}
+
+// removeDir removes the worktrees under ws (any subfolder holding a .git file), then ws itself.
+func removeDir(ws string) error {
+	entries, err := os.ReadDir(ws)
+	if err != nil {
+		return nil // nothing on disk
+	}
+	var wts []string
+	for _, e := range entries {
+		p := filepath.Join(ws, e.Name())
+		if _, err := os.Stat(filepath.Join(p, ".git")); err != nil {
+			continue
+		}
+		if out, err := Git(p, "status", "--porcelain"); err != nil || out != "" {
+			if err == nil {
+				err = ErrDirty
+			}
+			return fmt.Errorf("%s: %w", e.Name(), err)
+		}
+		wts = append(wts, p)
+	}
+	for _, p := range wts {
+		if cd := commonDir(p); cd != "" {
+			if _, err := Git(cd, "worktree", "remove", p); err != nil {
+				return err
+			}
+		}
+	}
+	return os.RemoveAll(ws)
 }

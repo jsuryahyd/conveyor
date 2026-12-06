@@ -1,6 +1,9 @@
 package store
 
-import "testing"
+import (
+	"testing"
+	"time"
+)
 
 func TestChildKey(t *testing.T) {
 	for _, c := range []struct {
@@ -143,5 +146,53 @@ func TestSetParent(t *testing.T) {
 	}
 	if got, _ := GetTaskByKey(db, c.Key); got.ParentID != nil {
 		t.Fatalf("after clear: %+v", got)
+	}
+}
+
+func TestPruneNeverReusesKeys(t *testing.T) {
+	db := openTest(t)
+	r := mkRepo(t, db, "a")
+	links := []TaskRepo{{RepoID: r.ID, IsPrimary: true, Branch: "t"}}
+	p, _ := CreateTask(db, Task{Title: "p"}, links)
+	c, err := CreateTask(db, Task{Title: "c", ParentID: &p.ID, Status: StatusDone}, links)
+	if err != nil || c.Key != "CV-1A" {
+		t.Fatalf("child = %q, %v", c.Key, err)
+	}
+	top, _ := CreateTask(db, Task{Title: "t2", Status: StatusDone}, links)
+	if n, _, err := DeleteTasks(db, []int64{c.ID, top.ID}, time.Now()); err != nil || n != 2 {
+		t.Fatalf("pruned %d, %v", n, err)
+	}
+	if _, err := GetTaskByKey(db, c.Key); err == nil {
+		t.Error("pruned task still readable")
+	}
+	if ts, _ := ListTasks(db); len(ts) != 1 {
+		t.Errorf("list shows %d tasks, want 1", len(ts))
+	}
+	if rel, _ := ListRelations(db, p); len(rel.Children) != 0 {
+		t.Errorf("pruned child in relations: %+v", rel.Children)
+	}
+	if n, err := CreateTask(db, Task{Title: "n", ParentID: &p.ID}, links); err != nil || n.Key == c.Key {
+		t.Errorf("new child key %q, %v; pruned key reused", n.Key, err)
+	}
+	if n, err := CreateTask(db, Task{Title: "n"}, links); err != nil || n.Key == top.Key {
+		t.Errorf("new top key %q, %v; pruned key reused", n.Key, err)
+	}
+}
+
+// A comment that references a run of the pruned task (run_id) must not block the run delete.
+func TestPruneTaskWithRunComment(t *testing.T) {
+	db := openTest(t)
+	r := mkRepo(t, db, "a")
+	links := []TaskRepo{{RepoID: r.ID, IsPrimary: true, Branch: "t"}}
+	tk, _ := CreateTask(db, Task{Title: "t", Status: StatusDone}, links)
+	run, err := CreateRun(db, Run{TaskID: tk.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := AddComment(db, Comment{TaskID: tk.ID, Author: AuthorAgent, Body: "x", RunID: &run.ID}); err != nil {
+		t.Fatal(err)
+	}
+	if n, _, err := DeleteTasks(db, []int64{tk.ID}, time.Now()); err != nil || n != 1 {
+		t.Fatalf("pruned %d, %v", n, err)
 	}
 }

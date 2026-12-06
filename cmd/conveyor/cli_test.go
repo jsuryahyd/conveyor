@@ -17,6 +17,7 @@ import (
 var bin string
 
 func TestMain(m *testing.M) {
+	os.Unsetenv("CONVEYOR_HOOKS") // an agent session sets it; the CLI tests act as a human
 	dir, err := os.MkdirTemp("", "cvbin")
 	if err != nil {
 		panic(err)
@@ -55,6 +56,10 @@ func TestCLIFlow(t *testing.T) {
 	}
 	cv(t, home, "repo", "setup", name, "direnv allow .")
 	if out := cv(t, home, "repo", "setup", name); strings.TrimSpace(out) != "direnv allow ." {
+		t.Fatal(out)
+	}
+	cv(t, home, "repo", "check", name, "make ci")
+	if out := cv(t, home, "repo", "check", name); strings.TrimSpace(out) != "make ci" {
 		t.Fatal(out)
 	}
 	cv(t, home, "task", "new", "Do the thing", "--repo", name, "--todo")
@@ -655,5 +660,283 @@ func TestCLIAppAddManifest(t *testing.T) {
 	}
 	if b, err := exec.Command(bin, "--home", home, "app", "add", "Nope").CombinedOutput(); err == nil || !strings.Contains(string(b), "no installed preset") {
 		t.Fatalf("%v %s", err, b)
+	}
+}
+
+// cvCode runs the CLI and returns combined output and exit code.
+func cvCode(t *testing.T, home string, args ...string) (string, int) {
+	t.Helper()
+	b, err := exec.Command(bin, append([]string{"--home", home}, args...)...).CombinedOutput()
+	if ee, ok := err.(*exec.ExitError); ok {
+		return string(b), ee.ExitCode()
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b), 0
+}
+
+func intentCount(t *testing.T, home string) int {
+	t.Helper()
+	db, err := core.OpenDB(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var n int
+	db.QueryRow(`SELECT count(*) FROM ui_intents WHERE consumed_at IS NULL`).Scan(&n)
+	return n
+}
+
+func TestUIGo(t *testing.T) {
+	home := t.TempDir()
+	db, err := core.OpenDB(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.AddRepo(db, store.Repo{Name: "a", Path: "/x/a", DefaultBranch: "main"})
+	db.Close()
+	cv(t, home, "task", "new", "x", "--repo", "a")
+
+	if out, code := cvCode(t, home, "ui", "go", "BAD-1"); code != 1 || intentCount(t, home) != 0 {
+		t.Fatalf("bad key: code %d rows %d\n%s", code, intentCount(t, home), out)
+	}
+	if out, code := cvCode(t, home, "ui", "go", "nowhere"); code != 1 {
+		t.Fatalf("bad view: code %d\n%s", code, out)
+	}
+	// A stand-in for the app consuming rows: the CLI exits 0 and the intent carries the view.
+	app, _ := core.OpenDB(home)
+	defer app.Close()
+	got := make(chan store.Intent, 1)
+	go func() {
+		for {
+			if is, _ := store.ConsumeIntents(app, time.Now()); len(is) > 0 {
+				got <- is[0]
+				return
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	}()
+	if out, code := cvCode(t, home, "ui", "go", "CV-1"); code != 0 {
+		t.Fatalf("consumed: code %d\n%s", code, out)
+	}
+	if i := <-got; i.Verb != "go" || string(i.Args) != `{"name":"task","key":"CV-1"}` {
+		t.Fatalf("intent %+v", i)
+	}
+	// `automations --q` carries the search text (a connector action's `run` can pass a task key).
+	go func() {
+		for {
+			if is, _ := store.ConsumeIntents(app, time.Now()); len(is) > 0 {
+				got <- is[0]
+				return
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	}()
+	if out, code := cvCode(t, home, "ui", "go", "automations", "--q", "CV-1"); code != 0 {
+		t.Fatalf("automations --q: code %d\n%s", code, out)
+	}
+	if i := <-got; string(i.Args) != `{"name":"automations","q":"CV-1"}` {
+		t.Fatalf("intent %+v", i)
+	}
+	// No app consumes the row: wait out the 3 s, exit 3, leave nothing behind.
+	if out, code := cvCode(t, home, "ui", "go", "CV-1"); code != 3 || !strings.Contains(out, "not running") || intentCount(t, home) != 0 {
+		t.Fatalf("no app: code %d rows %d\n%s", code, intentCount(t, home), out)
+	}
+}
+
+func TestAtToken(t *testing.T) {
+	home := t.TempDir()
+	db, err := core.OpenDB(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.AddRepo(db, store.Repo{Name: "a", Path: "/x/a", DefaultBranch: "main"})
+	db.Close()
+	cv(t, home, "task", "new", "x", "--repo", "a")
+	cv(t, home, "task", "new", "y", "--repo", "a")
+
+	if out, code := cvCode(t, home, "task", "show", "@"); code != 3 || !strings.Contains(out, "not running") {
+		t.Fatalf("no state file: %d\n%s", code, out)
+	}
+	dead := exec.Command("true")
+	dead.Run() // exited and reaped: its pid is dead
+	if err := core.WriteUIState(home, core.UIView{Name: "task", Key: "CV-1"}, dead.Process.Pid, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if out, code := cvCode(t, home, "task", "show", "@"); code != 3 || !strings.Contains(out, "not running") {
+		t.Fatalf("dead pid: %d\n%s", code, out)
+	}
+	for _, c := range []struct {
+		v    core.UIView
+		want string // "" = no task open
+	}{
+		{core.UIView{Name: "task", Key: "CV-1"}, "CV-1"},
+		{core.UIView{Name: "epic", Key: "CV-1", Task: "CV-2"}, "CV-2"},
+		{core.UIView{Name: "epic", Key: "CV-1"}, "CV-1"},
+		{core.UIView{Name: "board"}, ""},
+	} {
+		core.WriteUIState(home, c.v, os.Getpid(), time.Now())
+		out, code := cvCode(t, home, "task", "show", "@", "--json")
+		if c.want == "" {
+			if code != 3 || !strings.Contains(out, "no task is open") {
+				t.Fatalf("%+v: %d\n%s", c.v, code, out)
+			}
+			continue
+		}
+		if code != 0 || !strings.Contains(out, `"key": "`+c.want+`"`) {
+			t.Fatalf("%+v: %d\n%s", c.v, code, out)
+		}
+	}
+	if out := cv(t, home, "ui", "current", "--json"); !strings.Contains(out, `"name": "board"`) {
+		t.Fatal(out)
+	}
+}
+
+// Golden: a running task with the bundled PR check installed.
+func TestActionsGolden(t *testing.T) {
+	home := t.TempDir()
+	db, err := core.OpenDB(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.AddRepo(db, store.Repo{Name: "a", Path: "/x/a", DefaultBranch: "main"})
+	db.Close()
+	cv(t, home, "task", "new", "x", "--repo", "a")
+	db, _ = core.OpenDB(home)
+	db.Exec(`UPDATE tasks SET status='running'`) // humans can't move into running
+	db.Close()
+	cv(t, home, "app", "install", "../../examples/pr-check.json")
+
+	const want = `[
+{"label":"Move to review","kind":"builtin","argv":["conveyor","task","move","CV-1","review"]},
+{"label":"Cancel","kind":"builtin","argv":["conveyor","task","cancel","CV-1"],"confirm":"Cancel CV-1?"},
+{"label":"Stop","kind":"builtin","argv":["conveyor","task","stop","CV-1"],"confirm":"Stop CV-1?"},
+{"label":"Open shell","kind":"builtin","argv":["conveyor","task","open","CV-1","--shell"]},
+{"label":"Open resume","kind":"builtin","argv":["conveyor","task","open","CV-1","--resume"]},
+{"label":"Open fresh","kind":"builtin","argv":["conveyor","task","open","CV-1","--fresh"]},
+{"label":"Comment","kind":"builtin","argv":["conveyor","task","comment","CV-1","{text}"],"needs_text":true},
+{"label":"Check PR","kind":"app","app":"PR check","argv":["conveyor","app","run","PR check","check","CV-1","--place","task_sidebar"]},
+{"label":"Open in PR check","kind":"app","app":"PR check","argv":["conveyor","app","open","PR check","CV-1"]},
+{"label":"Open task","kind":"nav","argv":["conveyor","ui","go","CV-1"]}
+]`
+	var norm = func(s string) string {
+		var v any
+		if err := json.Unmarshal([]byte(s), &v); err != nil {
+			t.Fatal(err, s)
+		}
+		b, _ := json.Marshal(v)
+		return string(b)
+	}
+	if got := cv(t, home, "actions", "CV-1", "--json"); norm(got) != norm(want) {
+		t.Fatalf("got %s\nwant %s", norm(got), norm(want))
+	}
+	if got := norm(cv(t, home, "actions", "--json")); strings.Contains(got, "CV-1") || !strings.Contains(got, `"ui","palette"`) {
+		t.Fatalf("no-key list: %s", got)
+	}
+	if _, code := cvCode(t, home, "actions", "NOPE-9"); code != 1 {
+		t.Fatalf("bad key: code %d", code)
+	}
+}
+
+// harness grade maps difficulty to a runner's model; harness models groups runs by (runner, model); show --runs prints it.
+func TestHarnessModelsCLI(t *testing.T) {
+	home := t.TempDir()
+	if got := strings.TrimSpace(cv(t, home, "harness", "grade", "agy", "hard")); got != "gemini-4-hydrogen-high" {
+		t.Fatalf("grade: %q", got)
+	}
+	if out := cvFail(t, home, "harness", "grade", "claude", "trivial"); !strings.Contains(out, "grades: easy, medium, hard") {
+		t.Fatal(out)
+	}
+	repo := t.TempDir()
+	for _, args := range [][]string{{"init", "-b", "main"}, {"-c", "user.name=t", "-c", "user.email=t@t", "commit", "--allow-empty", "-m", "i"}} {
+		if b, err := exec.Command("git", append([]string{"-C", repo}, args...)...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, b)
+		}
+	}
+	cv(t, home, "repo", "add", repo)
+	cv(t, home, "task", "new", "T", "--repo", filepath.Base(repo))
+	db, err := core.OpenDB(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tk, _ := store.GetTaskByKey(db, "CV-1")
+	store.CreateRun(db, store.Run{TaskID: tk.ID, Kind: "auto", Mode: "fresh", Status: "finished", Runner: "claude", Model: "opus"})
+	db.Close()
+	if out := cv(t, home, "task", "show", "CV-1", "--runs"); !strings.Contains(out, "finished model=opus") {
+		t.Fatal(out)
+	}
+	if out := cv(t, home, "harness", "models"); !regexp.MustCompile(`claude\s+opus\s+1\s+0\s+0\s+0`).MatchString(out) {
+		t.Fatal(out)
+	}
+	if out := cv(t, home, "harness", "stale", "--ledger", "../../docs/harness-ledger.md", "--current", "Nothing 1"); !strings.Contains(out, "CV-112D4") {
+		t.Fatal(out)
+	}
+}
+
+// From an agent session, `task comment` on another task's key is sent as a task message from the
+// session's task (it wakes the target); on its own key it stays an agent comment.
+func TestAgentCommentOnOtherTaskIsMessage(t *testing.T) {
+	home := t.TempDir()
+	repo := t.TempDir()
+	if b, err := exec.Command("git", "-C", repo, "init", "-b", "main").CombinedOutput(); err != nil {
+		t.Fatalf("git init: %v\n%s", err, b)
+	}
+	cv(t, home, "repo", "add", repo)
+	cv(t, home, "task", "new", "Sender", "--repo", filepath.Base(repo))
+	cv(t, home, "task", "new", "Target", "--repo", filepath.Base(repo), "--todo")
+	cwd := filepath.Join(home, "workspaces", "CV-1", "repo")
+	os.MkdirAll(cwd, 0o755)
+	comment := func(key, body string) string {
+		c := exec.Command(bin, "--home", home, "task", "comment", key, body)
+		c.Dir, c.Env = cwd, append(os.Environ(), "CONVEYOR_HOOKS="+home)
+		b, err := c.CombinedOutput()
+		if err != nil {
+			t.Fatalf("task comment %s: %v\n%s", key, err, b)
+		}
+		return string(b)
+	}
+	if out := comment("CV-2", "please rebase"); !strings.Contains(out, "CV-2: queued") {
+		t.Fatalf("not sent as a message: %q", out)
+	}
+	comment("CV-1", "note to self")
+	source := func(key string) (author, src string) {
+		var task struct {
+			Comments []struct{ Author, Source string } `json:"comments"`
+		}
+		if err := json.Unmarshal([]byte(cv(t, home, "task", "show", key, "--thread", "--json")), &task); err != nil || len(task.Comments) == 0 {
+			t.Fatalf("show %s: %v %+v", key, err, task)
+		}
+		c := task.Comments[len(task.Comments)-1]
+		return c.Author, c.Source
+	}
+	if a, s := source("CV-2"); a != store.AuthorSystem || s != core.SourceTask+"CV-1" {
+		t.Errorf("CV-2 got %s/%s, want system/task:CV-1", a, s)
+	}
+	if a, s := source("CV-1"); a != store.AuthorAgent || s != "" {
+		t.Errorf("CV-1 got %s/%s, want agent", a, s)
+	}
+}
+
+// An action whose run calls `connector run` on itself must fail fast, not recurse forever.
+func TestConnectorRunRefusesReentry(t *testing.T) {
+	home := t.TempDir()
+	m := filepath.Join(t.TempDir(), "m.json")
+	run := bin + " --home " + home + " connector run loop a"
+	b, _ := json.Marshal(map[string]any{"version": 4, "name": "loop", "actions": []map[string]any{
+		{"id": "a", "label": "A", "places": []string{"global_nav"}, "run": run}}})
+	os.WriteFile(m, b, 0o644)
+	cv(t, home, "connector", "install", m)
+	cmd := exec.Command(bin, "--home", home, "connector", "run", "loop", "a")
+	done := make(chan []byte)
+	go func() { out, _ := cmd.CombinedOutput(); done <- out }()
+	select {
+	case out := <-done:
+		if cmd.ProcessState.Success() || !strings.Contains(string(out), "already running") {
+			t.Fatalf("want refusal, got %v: %s", cmd.ProcessState, out)
+		}
+	case <-time.After(20 * time.Second):
+		cmd.Process.Kill()
+		t.Fatal("connector run hung")
 	}
 }

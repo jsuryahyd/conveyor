@@ -2,6 +2,7 @@ package store
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
 	"slices"
 	"strconv"
@@ -87,7 +88,7 @@ type Relations struct {
 
 // reachKeys runs a recursive query that yields task ids and returns their keys in id order.
 func reachKeys(db *sql.DB, cte string, args ...any) ([]string, error) {
-	rows, err := db.Query(`WITH RECURSIVE r(id) AS (`+cte+`) SELECT t.key FROM r JOIN tasks t ON t.id=r.id ORDER BY t.id`, args...)
+	rows, err := db.Query(`WITH RECURSIVE r(id) AS (`+cte+`) SELECT t.key FROM r JOIN tasks t ON t.id=r.id WHERE t.deleted_at IS NULL ORDER BY t.id`, args...)
 	if err != nil {
 		return nil, fmt.Errorf("reach: %w", err)
 	}
@@ -208,6 +209,35 @@ func OpenBlockers(db *sql.DB, taskID int64) ([]string, error) {
 	return keys, rows.Err()
 }
 
+// Blockers returns the tasks that directly block taskID, in any status, oldest first.
+func Blockers(db *sql.DB, taskID int64) ([]Task, error) {
+	rows, err := db.Query(`SELECT from_id FROM task_links WHERE kind=? AND to_id=? ORDER BY from_id`, LinkBlocks, taskID)
+	if err != nil {
+		return nil, fmt.Errorf("blockers: %w", err)
+	}
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("scan blocker: %w", err)
+		}
+		ids = append(ids, id)
+	}
+	rows.Close()
+	var out []Task
+	for _, id := range ids {
+		t, err := GetTask(db, id)
+		if errors.Is(err, sql.ErrNoRows) {
+			continue // soft-deleted
+		} else if err != nil {
+			return nil, err
+		}
+		out = append(out, t)
+	}
+	return out, nil
+}
+
 func listRefs(db *sql.DB, q string, args ...any) ([]TaskRef, error) {
 	rows, err := db.Query(q, args...)
 	if err != nil {
@@ -250,7 +280,7 @@ func ListRelations(db *sql.DB, t Task) (Relations, error) {
 			rel.Parent = &ps[0]
 		}
 	}
-	if rel.Children, err = listRefs(db, `SELECT key, title, status FROM tasks WHERE parent_id=? ORDER BY id`, t.ID); err != nil {
+	if rel.Children, err = listRefs(db, `SELECT key, title, status FROM tasks WHERE parent_id=? AND deleted_at IS NULL ORDER BY id`, t.ID); err != nil {
 		return rel, fmt.Errorf("children: %w", err)
 	}
 	rows, err := db.Query(`SELECT l.kind, 1, t.key, t.title, t.status FROM task_links l JOIN tasks t ON t.id=l.to_id WHERE l.from_id=?

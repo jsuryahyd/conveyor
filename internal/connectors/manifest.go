@@ -473,18 +473,23 @@ func runConnectorAction(db *sql.DB, app, id, place, key, repo string) (string, e
 		run = sv.Run
 	}
 	cmd := RenderManifest(run, vars)
+	env, err := actionsEnv(app, id)
+	if err != nil {
+		return "", err
+	}
 	if act.Timeline && key != "" {
 		if t, err := store.GetTaskByKey(db, key); err == nil {
 			_ = store.RecordEvent(db, t.ID, "connector", app+": "+act.Label)
 		}
 	}
 	if !act.Output {
-		return "", runShell("open app", cmd)
+		return "", runShell("open app", cmd, env)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), appTimeout)
 	defer cancel()
 	c := exec.CommandContext(ctx, "sh", "-c", cmd)
 	c.Dir = cwd
+	c.Env = env
 	b, err := c.CombinedOutput()
 	out := strings.TrimSpace(string(b))
 	if len(out) > 4096 {
@@ -523,7 +528,7 @@ func StopConnectorService(db *sql.DB, app, id, place, key string) error {
 	if !ok {
 		return fmt.Errorf("action %q has no service at %q", id, place)
 	}
-	return runShell("stop "+act.Label, RenderManifest(sv.Stop, vars))
+	return runShell("stop "+act.Label, RenderManifest(sv.Stop, vars), nil)
 }
 
 // resolveAction finds the action and the variables and directory its scripts run with (the worktree of repo, "" = primary).

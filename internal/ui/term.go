@@ -15,6 +15,7 @@ type TermInfo struct {
 	ID     string `json:"id"`
 	Title  string `json:"title"`
 	Exited bool   `json:"exited"`
+	Attach bool   `json:"-"` // attached to the live bg session
 }
 
 // TermBuf is a terminal's scrollback (base64) and the byte count it ends at.
@@ -27,6 +28,18 @@ var (
 	termMu   sync.Mutex
 	termsFor = map[string][]TermInfo{} // task key -> its terminals
 )
+
+// termLive: the task has an attach terminal whose process is still running (expanded or collapsed).
+func termLive(key string) bool {
+	termMu.Lock()
+	defer termMu.Unlock()
+	for _, t := range termsFor[key] {
+		if t.Attach && !term.Exited(t.ID) {
+			return true
+		}
+	}
+	return false
+}
 
 // startTerms wires pty output to Wails events; chunks are "<end>:<base64>".
 func (a *App) startTerms() {
@@ -57,7 +70,7 @@ func (a *App) TermStart(key, kind, repo string) (TermInfo, error) {
 	if err != nil {
 		return TermInfo{}, err
 	}
-	info := TermInfo{ID: id, Title: title}
+	info := TermInfo{ID: id, Title: title, Attach: strings.HasPrefix(kind, "attach")}
 	termMu.Lock()
 	termsFor[key] = append(termsFor[key], info)
 	termMu.Unlock()

@@ -192,6 +192,39 @@ func TestBlockedTaskWaits(t *testing.T) {
 	}
 }
 
+// stack: a blocker in review lets the task start, on the blocker's branch; a restack that fails parks it in needs_you.
+func TestStackedTaskStartsOnBlockerInReview(t *testing.T) {
+	e := setup(t)
+	blocker := e.task(t, "first", 0)
+	waiting := e.task(t, "second", 0)
+	store.AddLink(e.db, blocker.ID, waiting.ID, store.LinkBlocks)
+	store.AddLabel(e.db, waiting.ID, store.LabelStack)
+	e.tick(t) // blocker launches and gets its worktree
+	bwt := *e.get(t, blocker.ID).Repos[0].WorktreePath
+	git(t, bwt, "commit", "--allow-empty", "-m", "blocker work")
+	e.db.Exec(`UPDATE tasks SET status=? WHERE id=?`, store.StatusReview, blocker.ID)
+	e.tick(t)
+	w := e.get(t, waiting.ID)
+	if w.Status != store.StatusRunning {
+		t.Fatalf("stacked task did not start: %s", w.Status)
+	}
+	if err := exec.Command("git", "-C", *w.Repos[0].WorktreePath, "merge-base", "--is-ancestor", e.get(t, blocker.ID).Repos[0].Branch, "HEAD").Run(); err != nil {
+		t.Fatal("stacked task's branch is not on its blocker's branch")
+	}
+
+	// A blocker in review whose branch does not exist: not started, a system comment says why.
+	ghost := e.task(t, "ghost", 0)
+	held := e.task(t, "third", 0)
+	e.db.Exec(`UPDATE tasks SET status=? WHERE id=?`, store.StatusReview, ghost.ID)
+	store.AddLink(e.db, ghost.ID, held.ID, store.LinkBlocks)
+	store.AddLabel(e.db, held.ID, store.LabelStack)
+	e.tick(t)
+	cs, _ := store.ListComments(e.db, held.ID)
+	if got := e.get(t, held.ID).Status; got != store.StatusNeedsYou || len(cs) == 0 || !strings.Contains(cs[len(cs)-1].Body, "does not exist") {
+		t.Fatalf("held task: status %s, comments %+v", got, cs)
+	}
+}
+
 // Backlog is parked: clearing blockers never starts it. Only todo tasks auto-start (TestBlockedTaskWaits).
 func TestBacklogTaskStaysParkedWhenBlockerDone(t *testing.T) {
 	e := setup(t)
@@ -288,6 +321,36 @@ func TestResumeVsFresh(t *testing.T) {
 		run, _ := store.LatestRun(e.db, tk.ID)
 		if tc.resume && (run.Mode != "resume" || run.SessionID == nil || *run.SessionID != sess) {
 			t.Errorf("resume run %+v", run)
+		}
+	}
+}
+
+// A PR review comment starts fresh unless the latest run was itself triggered by PR review comments.
+func TestPRReviewFreshUnlessLastWasPRReview(t *testing.T) {
+	for _, tc := range []struct {
+		prevSource, body string
+		resume           bool
+	}{
+		{"", "", false},                 // last run was a work run
+		{core.SourcePRReview, "", true}, // last run was a PR review
+		{"", "#resume go on", true},     // explicit directive wins
+	} {
+		e := setup(t)
+		tk := e.task(t, "t", 0)
+		r, _ := store.CreateRun(e.db, store.Run{TaskID: tk.ID, Kind: "auto", Mode: "fresh", Status: "launching"})
+		sess, bg := "sess-1", "oldbg001"
+		r.SessionID, r.BgID, r.Status, r.CtxPeak = &sess, &bg, "finished", 1000
+		store.UpdateRun(e.db, r)
+		prev, _ := store.AddComment(e.db, store.Comment{TaskID: tk.ID, Author: store.AuthorSystem, Source: tc.prevSource, Body: "earlier"})
+		store.ConsumeComments(e.db, []int64{prev.ID}, r.ID)
+		store.AddComment(e.db, store.Comment{TaskID: tk.ID, Author: store.AuthorSystem, Source: core.SourcePRReview, Body: "PR review on x"})
+		if tc.body != "" {
+			store.AddComment(e.db, store.Comment{TaskID: tk.ID, Author: store.AuthorHuman, Body: tc.body})
+		}
+		e.now = time.Now().Add(time.Minute)
+		e.tick(t)
+		if a := strings.Join(launches(t, e.fake)[0], " "); strings.Contains(a, "--resume") != tc.resume {
+			t.Errorf("%+v: resume=%v: %q", tc, !tc.resume, a)
 		}
 	}
 }
@@ -694,6 +757,23 @@ func TestEpicWaitsWhileChildrenQueued(t *testing.T) {
 	}
 }
 
+// A human comment on an epic must not wait for its sub-tasks to settle.
+func TestEpicLaunchesForHumanCommentBesideTodoChild(t *testing.T) {
+	e := setup(t)
+	root, child := e.epic(t, store.StatusNeedsYou)
+	store.UpdateTaskStatus(e.db, root.ID, store.StatusTodo, store.ActorHuman)
+	store.UpdateTaskStatus(e.db, child.ID, store.StatusTodo, store.ActorHuman)
+	c, err := store.AddComment(e.db, store.Comment{TaskID: root.ID, Author: "human", Body: "expand on AC4"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.db.Exec(`UPDATE comments SET send_now=1 WHERE id=?`, c.ID)
+	e.tick(t)
+	if got := e.get(t, root.ID); got.Status != store.StatusRunning {
+		t.Fatalf("epic did not answer the human comment: %s", got.Status)
+	}
+}
+
 // A spawned `[todo]` child blocked by a task starts once the blocker is done; a plain one stays in backlog.
 func TestSpawnedTodoChildStartsAfterBlocker(t *testing.T) {
 	e := setup(t)
@@ -738,6 +818,7 @@ func TestReapAgy(t *testing.T) {
 	runnerName := "agy"
 	tk := e.task(t, "t", 0)
 	tk.Runner = &runnerName
+	tk.Description = "Approach: settled" // not a first-run Approach, so done goes to review
 	if err := store.UpdateTask(e.db, tk); err != nil {
 		t.Fatal(err)
 	}
@@ -780,6 +861,7 @@ func TestReapAgyInterruptedDoesNotCopyPriorReply(t *testing.T) {
 	runnerName := "agy"
 	tk := e.task(t, "t", 0)
 	tk.Runner = &runnerName
+	tk.Description = "Approach: settled" // not a first-run Approach, so done goes to review
 	if err := store.UpdateTask(e.db, tk); err != nil {
 		t.Fatal(err)
 	}
@@ -826,6 +908,7 @@ func TestReapAgyQuotingInterruptDoesNotFalsePositive(t *testing.T) {
 	runnerName := "agy"
 	tk := e.task(t, "t", 0)
 	tk.Runner = &runnerName
+	tk.Description = "Approach: settled" // not a first-run Approach, so done goes to review
 	if err := store.UpdateTask(e.db, tk); err != nil {
 		t.Fatal(err)
 	}
@@ -1036,5 +1119,57 @@ func TestTickWritesHeartbeat(t *testing.T) {
 	}
 	if store.HeartbeatStale(e.db, e.now.Add(44*time.Second)) || !store.HeartbeatStale(e.db, e.now.Add(46*time.Second)) {
 		t.Error("stale should start after 3 intervals")
+	}
+}
+
+func TestSkillPreflight(t *testing.T) {
+	t.Setenv("HOME", t.TempDir()) // ListSkills also scans ~/.claude
+	e := setup(t)
+	sk := filepath.Join(e.repo.Path, ".claude", "skills", "tdd")
+	os.MkdirAll(sk, 0o755)
+	os.WriteFile(filepath.Join(sk, "SKILL.md"), []byte("---\nname: tdd\ndescription: d\n---\n"), 0o644)
+	bad, ok := e.task(t, "Bad", 1), e.task(t, "Ok", 0)
+	store.AddLabel(e.db, bad.ID, "skill:tdd")
+	store.AddLabel(e.db, bad.ID, "skill:nope")
+	store.AddLabel(e.db, ok.ID, "skill:tdd")
+	store.AddLabel(e.db, ok.ID, "skill:plug:thing") // namespaced: not checkable, passes
+	e.tick(t)
+	if got := e.get(t, bad.ID); got.Status != store.StatusNeedsYou {
+		t.Fatalf("bad status %s", got.Status)
+	}
+	if got := e.get(t, ok.ID); got.Status != store.StatusRunning {
+		t.Fatalf("ok status %s", got.Status)
+	}
+	cs, _ := store.ListComments(e.db, bad.ID)
+	if len(cs) != 1 || cs[0].Author != store.AuthorSystem || !strings.Contains(cs[0].Body, "nope") || strings.Contains(cs[0].Body, "tdd") {
+		t.Errorf("comments %+v", cs)
+	}
+	if ls := launches(t, e.fake); len(ls) != 1 {
+		t.Errorf("launches %v", ls)
+	}
+}
+
+// A launched run records the model it resolved to, including one set only by the agent's frontmatter.
+func TestRunRecordsModel(t *testing.T) {
+	e := setup(t)
+	t.Setenv("HOME", t.TempDir())
+	store.SetSetting(e.db, "default_model", "sonnet")
+	dir := filepath.Join(e.repo.Path, ".claude", "agents")
+	os.MkdirAll(dir, 0o755)
+	os.WriteFile(filepath.Join(dir, "a.md"), []byte("---\nname: a\nmodel: opus\n---\n"), 0o644)
+	str := func(s string) *string { return &s }
+	for _, c := range []struct {
+		model, agent *string
+		want         string
+	}{{nil, nil, "sonnet"}, {str("haiku"), nil, "haiku"}, {nil, str("a"), "opus"}} {
+		tk := e.task(t, "t", 0)
+		tk.Model, tk.Agent = c.model, c.agent
+		if err := store.UpdateTask(e.db, tk); err != nil {
+			t.Fatal(err)
+		}
+		e.tick(t)
+		if run, _ := store.LatestRun(e.db, tk.ID); run.Model != c.want {
+			t.Errorf("%v %v: run model %q want %q", c.model, c.agent, run.Model, c.want)
+		}
 	}
 }

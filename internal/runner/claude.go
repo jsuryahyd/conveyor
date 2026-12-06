@@ -26,12 +26,13 @@ func (c *ClaudeRunner) Launch(ctx context.Context, s LaunchSpec) (string, string
 		Agent:        s.Agent,
 		MCPConfig:    s.MCPConfig,
 		Bypass:       s.Bypass,
+		Chrome:       s.Chrome,
 	})
 	return bgID, "", err
 }
 
 func (c *ClaudeRunner) Resume(ctx context.Context, bgID, sessionID string, s LaunchSpec) (string, error) {
-	return claude.Resume(ctx, s.Cwd, bgID, sessionID, s.SettingsPath, s.Prompt, s.AddDirs)
+	return claude.Resume(ctx, s.Cwd, bgID, sessionID, s.SettingsPath, s.Prompt, s.AddDirs, s.Chrome)
 }
 
 func (c *ClaudeRunner) Stop(ctx context.Context, bgID string) error {
@@ -47,11 +48,11 @@ func (c *ClaudeRunner) AttachCommand(bgID string) string {
 }
 
 func (c *ClaudeRunner) ResumeCommand(sessionID, settingsPath string, addDirs []string) string {
-	return claude.ResumeCommand(sessionID, settingsPath, addDirs)
+	return TerminalEnv + claude.ResumeCommand(sessionID, settingsPath, addDirs)
 }
 
 func (c *ClaudeRunner) FreshCommand(settingsPath, briefPath string, addDirs []string) string {
-	return claude.FreshCommand(settingsPath, briefPath, addDirs)
+	return TerminalEnv + claude.FreshCommand(settingsPath, briefPath, addDirs)
 }
 
 func (c *ClaudeRunner) WriteSettings(home, conveyorBin string) (string, error) {

@@ -50,7 +50,7 @@ func reviewTask(t *testing.T) (*core.Service, store.Task) {
 
 const threads = `{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[
  {"isResolved":true,"comments":{"nodes":[{"databaseId":12}]}},
- {"isResolved":false,"comments":{"nodes":[{"databaseId":11}]}}]}}}}}`
+ {"isResolved":false,"comments":{"nodes":[{"databaseId":11},{"databaseId":13}]}}]}}}}}`
 
 func TestReviewCheckPostsOnceThenBacksOff(t *testing.T) {
 	dir := fakeAPI(t,
@@ -106,6 +106,36 @@ func TestReviewCheckPostsOnceThenBacksOff(t *testing.T) {
 	}
 	if !strings.Contains(a.ActionArg, `"--step","1"`) {
 		t.Errorf("arg %s", a.ActionArg)
+	}
+}
+
+// CV-226: an unresolved thread older than the watermark is sent again until the agent replies in it.
+func TestReviewCheckResendsUnresolvedThread(t *testing.T) {
+	thread := `{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[
+ {"isResolved":false,"comments":{"nodes":[{"databaseId":11}]}}]}}}}}`
+	old := `{"id":11,"body":"nil deref","path":"a.go","line":3,"user":{"login":"bob"}}`
+	dir := fakeAPI(t, `[]`, `[`+old+`]`, thread)
+	svc, tk := reviewTask(t)
+	ctx := context.Background()
+	if err := store.SavePRReview(svc.DB, store.PRReview{TaskID: tk.ID, RepoID: tk.Repos[0].RepoID, SeenInlineID: 11}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReviewCheck(ctx, svc, tk.Key, 0); err != nil {
+		t.Fatal(err)
+	}
+	cs, _ := store.ListComments(svc.DB, tk.ID)
+	if len(cs) != 1 || !strings.Contains(cs[0].Body, "> a.go:3 (bob), still unresolved\nnil deref") {
+		t.Fatalf("unresolved thread not resent: %+v", cs)
+	}
+	// The agent replied in the thread: quiet until the reviewer answers.
+	os.WriteFile(filepath.Join(dir, "comments.json"), []byte(`[`+old+`,{"id":12,"body":"ai agent: fixed","path":"a.go","line":3,"user":{"login":"me"}}]`), 0o644)
+	os.WriteFile(filepath.Join(dir, "threads.json"), []byte(`{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[
+ {"isResolved":false,"comments":{"nodes":[{"databaseId":11},{"databaseId":12}]}}]}}}}}`), 0o644)
+	if _, err := ReviewCheck(ctx, svc, tk.Key, 0); err != nil {
+		t.Fatal(err)
+	}
+	if cs, _ = store.ListComments(svc.DB, tk.ID); len(cs) != 1 {
+		t.Fatalf("thread with an agent reply resent: %d comments", len(cs))
 	}
 }
 
@@ -286,5 +316,67 @@ func TestReviewCheckReschedulesAfterError(t *testing.T) {
 	}
 	if !strings.Contains(a.ActionArg, `"--step","1"`) {
 		t.Errorf("arg %s", a.ActionArg)
+	}
+}
+
+func TestReviewHeaderByReviewerKind(t *testing.T) {
+	noThreads := `{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[]}}}}}`
+	for _, c := range []struct {
+		name, review       string
+		wantHuman, wantBot bool
+	}{
+		{"human", `{"login":"bob"}`, true, false},
+		{"bot", `{"login":"coderabbitai[bot]","type":"Bot"}`, false, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			fakeAPI(t, `[{"id":10,"body":"please rename","state":"COMMENTED","user":`+c.review+`}]`, `[]`, noThreads)
+			svc, tk := reviewTask(t)
+			if _, err := ReviewCheck(context.Background(), svc, tk.Key, 0); err != nil {
+				t.Fatal(err)
+			}
+			cs, _ := store.ListComments(svc.DB, tk.ID)
+			if len(cs) != 1 {
+				t.Fatalf("want one comment, got %d", len(cs))
+			}
+			b := cs[0].Body
+			if got := strings.Contains(b, "do not resolve"); got != c.wantHuman {
+				t.Errorf("human rule present=%v in %q", got, b)
+			}
+			if got := strings.Contains(b, "then resolve it"); got != c.wantBot {
+				t.Errorf("bot rule present=%v in %q", got, b)
+			}
+			if !strings.Contains(b, "Decision needed:") {
+				t.Errorf("no decision rule in %q", b)
+			}
+		})
+	}
+}
+
+func TestReviewCheckStoresChecksOnEpicFlow(t *testing.T) {
+	dir := fakeAPI(t, `[]`, `[]`, threads)
+	os.WriteFile(filepath.Join(dir, "runs.json"), []byte(`{"check_runs":[{"name":"test","conclusion":"failure"},{"name":"lint","conclusion":"success"}]}`), 0o644)
+	os.WriteFile(filepath.Join(dir, "pulls.json"), []byte(`{"mergeable_state":"clean","head":{"sha":"abc"}}`), 0o644)
+	svc, tk := reviewTask(t)
+	if err := store.MakeEpic(svc.DB, tk.ID, "e"); err != nil {
+		t.Fatal(err)
+	}
+	f, err := store.StartFlow(svc.DB, tk.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tk, _ = store.GetTask(svc.DB, tk.ID)
+	if err := store.SyncFlowTasks(svc.DB, f.ID, []store.Task{tk}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReviewCheck(context.Background(), svc, tk.Key, 0); err != nil {
+		t.Fatal(err)
+	}
+	cs, _ := store.ListComments(svc.DB, tk.ID)
+	if len(cs) != 1 || !strings.Contains(cs[0].Body, "Failing CI checks: test.") {
+		t.Fatalf("want one CI comment, got %+v", cs)
+	}
+	prs, _ := store.ListFlowPRs(svc.DB, f.ID)
+	if len(prs) != 1 || prs[0].Checks == nil || *prs[0].Checks != `["test"]` || *prs[0].HeadSHA != "abc" {
+		t.Errorf("flow pr %+v", prs)
 	}
 }

@@ -90,6 +90,45 @@ func TestStopCompletionCheckBlocksThenFinishes(t *testing.T) {
 	}
 }
 
+// A blocked Stop's decision/finding/learning/spawn lines are carried to the run's final Stop.
+func TestBlockedStopKeepsBlockLines(t *testing.T) {
+	e := setup(t, store.StatusRunning)
+	store.AddLabel(e.db, e.task.ID, "skill:tdd")
+	wt, _ := e.worktree(t)
+	os.WriteFile(filepath.Join(wt, "dirty"), []byte("d"), 0o644) // uncommitted: the first Stop is blocked
+	tp := writeTranscript(t, `{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","input":{}}]}}`)
+	e.run(t, "auto", "running", "S1", "p")
+	blocked := "Answer.\n<conveyor>\nstatus: done\nsummary: s\nlearning: held learning\ndecision: held d — why\ndecision: both d — why\nfinding: held f (source: test)\nspawn: held child | do it\n</conveyor>"
+	if out, err := e.fireOut(t, "Stop", map[string]any{"session_id": "S1", "last_assistant_message": blocked, "transcript_path": tp}); err != nil || !strings.Contains(out, "block") {
+		t.Fatalf("first stop not blocked: %q %v", out, err)
+	}
+	os.Remove(filepath.Join(wt, "dirty"))
+	final := "Done.\n<conveyor>\nstatus: done\nsummary: s\ndecision: both d — why\ndecision: final d — why\n</conveyor>"
+	if out, err := e.fireOut(t, "Stop", map[string]any{"session_id": "S1", "last_assistant_message": final, "transcript_path": tp, "stop_hook_active": true}); err != nil || out != "" {
+		t.Fatalf("second stop: %q %v", out, err)
+	}
+	ds, _ := store.ListDecisions(e.db, e.task.ID)
+	var got []string
+	for _, d := range ds {
+		got = append(got, d.Kind+":"+d.Body)
+	}
+	if want := "decision:held d — why decision:both d — why decision:final d — why finding:held f (source: test)"; strings.Join(got, " ") != want {
+		t.Errorf("entries %q, want %q", strings.Join(got, " "), want)
+	}
+	if ls, _ := store.ListLearnings(e.db); len(ls) != 1 || ls[0].Body != "held learning" {
+		t.Errorf("learnings %+v", ls)
+	}
+	var kids int
+	e.db.QueryRow(`SELECT COUNT(*) FROM tasks WHERE parent_id=? AND title='held child'`, e.task.ID).Scan(&kids)
+	if kids != 1 {
+		t.Errorf("held child spawned %d times, want 1", kids)
+	}
+	cs, _ := store.ListComments(e.db, e.task.ID)
+	if len(cs) != 1 || strings.Contains(cs[0].Body, "<held>") || !strings.HasPrefix(cs[0].Body, "Answer.") {
+		t.Errorf("comments %+v", cs)
+	}
+}
+
 func TestCompletionGapsSatisfied(t *testing.T) {
 	e := setup(t, store.StatusRunning)
 	store.AddLabel(e.db, e.task.ID, "skill:tdd")
@@ -130,14 +169,19 @@ func TestUntestedEdit(t *testing.T) {
 	test, ls := transcript.ToolUse{Name: "Bash", Command: "go test ./..."}, transcript.ToolUse{Name: "Bash", Command: "ls"}
 	for _, c := range []struct {
 		uses []transcript.ToolUse
+		cmds []string
 		want string
 	}{
-		{[]transcript.ToolUse{edit, test}, ""},
-		{[]transcript.ToolUse{test, edit, ls}, "/w/a.go"},
-		{[]transcript.ToolUse{test, doc}, ""},
-		{nil, ""},
+		{[]transcript.ToolUse{edit, test}, nil, ""},
+		{[]transcript.ToolUse{test, edit, ls}, nil, "/w/a.go"},
+		{[]transcript.ToolUse{test, doc}, nil, ""},
+		{nil, nil, ""},
+		// With a check_command only a Bash call containing it counts; the keyword fallback is off.
+		{[]transcript.ToolUse{edit, test}, []string{"make ci"}, "/w/a.go"},
+		{[]transcript.ToolUse{edit, {Name: "Bash", Command: "cd x && make ci"}}, []string{"make ci"}, ""},
+		{[]transcript.ToolUse{edit, test}, []string{"make ci", "go test"}, ""},
 	} {
-		if got := untestedEdit(c.uses); got != c.want {
+		if got := untestedEdit(c.uses, c.cmds); got != c.want {
 			t.Errorf("%v: got %q want %q", c.uses, got, c.want)
 		}
 	}
@@ -173,5 +217,25 @@ func TestCompletionGapsChangeset(t *testing.T) {
 	gitT(t, wt, "push", "-q", "origin", tr.Branch)
 	if gaps, _ := completionGaps(e.db, e.status(t), r, p, true); len(gaps) != 0 {
 		t.Fatalf("gaps %q", gaps)
+	}
+}
+
+// An Approach run that edited code and reported done is not told to commit, push and open a PR:
+// nothing is owed before the human acks, and approach_hold parks it in needs_you (CV-262).
+func TestApproachRunSkipsCompletionCheck(t *testing.T) {
+	e := setup(t, store.StatusRunning)
+	e.task.Description = "do it"
+	if err := store.UpdateTask(e.db, e.task); err != nil {
+		t.Fatal(err)
+	}
+	wt, _ := e.worktree(t)
+	os.WriteFile(filepath.Join(wt, "x.go"), []byte("package x\n"), 0o644)
+	e.run(t, "auto", "running", "S1", "p")
+	out, err := e.fireOut(t, "Stop", map[string]any{"session_id": "S1", "last_assistant_message": "Built it.\n" + doneMsg})
+	if err != nil || out != "" {
+		t.Fatalf("approach run blocked: %q %v", out, err)
+	}
+	if got := e.status(t).Status; got != store.StatusNeedsYou {
+		t.Fatalf("status %s, want needs_you", got)
 	}
 }

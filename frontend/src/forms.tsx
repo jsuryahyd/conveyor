@@ -1,10 +1,10 @@
-import {useState} from 'react'
+import {useEffect, useState} from 'react'
 import {ActionIcon, Checkbox, Code, MultiSelect, PasswordInput, ScrollArea, SegmentedControl, Select, SelectProps, SimpleGrid, Table, TagsInput, Tabs, TextInput, Textarea, Title, Tooltip} from '@mantine/core'
 import {Button, Group, Modal, Stack, Text} from './ui'
 import {IconAdjustments} from '@tabler/icons-react'
-import {AddLabel, AddRepo, CreateTask, ExportState, GetPromptDefaults, GetTask, GetSettings, ImportState, ListAgents, ListCLIAgents, ListLabels, ListModels, ListRepos, PreviewBrief, Requirements, ShellPATHError, SetRepoSetupScript, SetSetting, SetTaskAgent, SetTaskModel, SetTaskRunner} from '../wailsjs/go/ui/App'
+import {AddLabel, AddRepo, CreateTask, ExportState, GetPromptDefaults, GetTask, GetSettings, ImportState, ListAgents, ListCLIAgents, ListLabels, ListModels, ListRepos, PreviewBrief, Requirements, ShellPATHError, SetRepoCheckCommand, SetRepoSetupScript, SetSetting, SetTaskAgent, SetTaskModel, SetTaskRunner} from '../wailsjs/go/ui/App'
 import {core, store} from '../wailsjs/go/models'
-import {Nav, errMsg} from './components'
+import {Nav, PlaybookSelect, errMsg, toast} from './components'
 import {Markdown, MarkdownEditor} from './markdown'
 import {listTasks, useData, useDraft} from './util'
 import {ThemePicker} from './themes'
@@ -26,12 +26,13 @@ export function NewTask({nav, close}: {nav: Nav; close: () => void}) {
     const {data: allLabels} = useData(ListLabels, [])
     const [epic, setEpic] = useState(false)
     const [epicName, setEpicName] = useState('')
+    const [playbook, setPlaybook] = useState('default')
     const prim = sel.includes(primary) ? primary : sel[0] ?? ''
     const submit = () =>
         CreateTask(core.NewTaskInput.createFrom({
             Title: title, Description: desc, Repos: sel, Primary: prim,
             Start: start, Model: model, Agent: agent, Runner: runner, ParentKey: parent, Epic: epic, EpicName: epicName.trim(),
-        })).then(key => Promise.all(labels.map(l => AddLabel(key, l))).then(() => key)).then(key => { setTitle(''); setDesc(''); close(); nav({name: 'task', key}) }, errMsg)
+        })).then(key => Promise.all((playbook === 'default' ? labels : [...labels.filter(l => !l.startsWith('playbook:')), 'playbook:' + playbook]).map(l => AddLabel(key, l).catch(e => toast(String(e))))).then(() => key)).then(key => { setTitle(''); setDesc(''); close(); nav({name: 'task', key}) }, errMsg)
     // Picking a parent prefills repos, primary, agent and runner from it; they stay editable. Clearing leaves them.
     const pickParent = (key: string | null) => {
         setParent(key ?? '')
@@ -53,6 +54,7 @@ export function NewTask({nav, close}: {nav: Nav; close: () => void}) {
                     <MultiSelect label="Repos" placeholder="Pick repos" description={repos?.length === 0 ? 'Add one on the Repos page first' : undefined}
                                  data={repos?.map(r => r.name) ?? []} value={sel} onChange={setSel}/>
                     {sel.length > 1 && <Select label="Primary repo" allowDeselect={false} data={sel} value={prim} onChange={v => setPrimary(v ?? '')}/>}
+                    <PlaybookSelect value={playbook} onChange={setPlaybook}/>
                     <TagsInput label="Labels" placeholder="Add label…" data={allLabels ?? []} value={labels} onChange={setLabels} splitChars={[',']}/>
                 </SimpleGrid>
                 <Text size="sm" weight={500} style={{marginTop: 10}}>Agents</Text>
@@ -160,7 +162,8 @@ function Repos() {
 
 function RepoRow({r, reload}: {r: store.Repo; reload: () => void}) {
     const [val, setVal] = useState(r.setup_script)
-    return (
+    const [chk, setChk] = useState(r.check_command)
+    return (<Stack gap="xs">
         <Group wrap={false} align="end">
             <Textarea style={{flex: 1}} autosize minRows={2} maxRows={10} value={val} onChange={e => setVal(e.target.value)}
                       styles={{input: {fontFamily: 'var(--mantine-font-family-monospace)'}}}
@@ -168,7 +171,13 @@ function RepoRow({r, reload}: {r: store.Repo; reload: () => void}) {
                       placeholder="direnv allow . && direnv exec . true"/>
             <Button disabled={val === r.setup_script} onClick={() => SetRepoSetupScript(r.name, val).then(reload, errMsg)}>Save</Button>
         </Group>
-    )
+        <Group wrap={false} align="end">
+            <TextInput style={{flex: 1}} value={chk} onChange={e => setChk(e.target.value)}
+                       label="Check command" description="Only Bash calls containing this count as running the repo's tests after an edit; empty falls back to keywords (test, build, lint...)."
+                       placeholder="make test"/>
+            <Button disabled={chk === r.check_command} onClick={() => SetRepoCheckCommand(r.name, chk).then(reload, errMsg)}>Save</Button>
+        </Group>
+    </Stack>)
 }
 
 export type Field = {k: string; label: string; desc: string; kind?: "area" | "md" | "model" | "runner" | "secret"}
@@ -201,7 +210,8 @@ const TABS: {name: string; fields: Field[]}[] = [
 /** Every setting label, for the command palette. */
 export const SETTING_LABELS = TABS.flatMap(t => t.fields.map(f => f.label))
 
-export function Settings() {
+/** tab opens that settings tab; task preselects it in the Prompts preview (the task Brief tab links here). */
+export function Settings({tab, task}: {tab?: string; task?: string}) {
     const {data, error, reload} = useData(GetSettings, [])
     const {data: defs} = useData(GetPromptDefaults, [])
     const known = new Set(TABS.flatMap(t => t.fields.map(f => f.k)))
@@ -211,14 +221,14 @@ export function Settings() {
             <Title order={3}>Settings</Title>
             {error && <Text tone="danger">{error}</Text>}
             {data && (
-                <Tabs defaultValue="General" keepMounted={false}>
+                <Tabs defaultValue={tab ?? "General"} keepMounted={false}>
                     <Tabs.List mb="md">{TABS.map(t => <Tabs.Tab key={t.name} value={t.name}>{t.name}</Tabs.Tab>)}<Tabs.Tab value="UI">UI</Tabs.Tab><Tabs.Tab value="Repos">Repos</Tabs.Tab><Tabs.Tab value="Requirements">Requirements</Tabs.Tab></Tabs.List>
                     {TABS.map(t => (
                         <Tabs.Panel key={t.name} value={t.name}>
                             <Stack>
                                 {(t.name === "General" ? [...t.fields, ...extra] : t.fields).map(f => <SettingRow key={f.k} f={f} v={data[f.k] ?? ""} reload={reload} ph={f.k === "prompt_fresh" ? defs?.fresh : f.k === "prompt_resume" ? defs?.resume : undefined}/>)}
                                 {t.name === "General" && <StateButtons reload={reload}/>}
-                                {t.name === "Prompts" && <PromptsInfo settings={data} protocol={defs?.protocol ?? ""}/>}
+                                {t.name === "Prompts" && <PromptsInfo settings={data} protocol={defs?.protocol ?? ""} task={task}/>}
                             </Stack>
                         </Tabs.Panel>
                     ))}
@@ -289,12 +299,15 @@ export function SettingRow({f, v, ph, reload}: {f: Field; v: string; ph?: string
 }
 
 /** What the agent receives: the built-in protocol (read-only) and a live preview of a task brief. */
-function PromptsInfo({settings, protocol}: {settings: Record<string, string>; protocol: string}) {
+function PromptsInfo({settings, protocol, task}: {settings: Record<string, string>; protocol: string; task?: string}) {
     const {data: tasks} = useData(listTasks, [])
-    const [key, setKey] = useState<string | null>(null)
+    const [key, setKey] = useState<string | null>(task ?? null)
     const [raw, setRaw] = useState("rendered")
     const sig = JSON.stringify(settings) // refetch when any setting is saved
     const {data: pv, error} = useData(() => key ? PreviewBrief(key) : Promise.resolve(undefined), [key, sig])
+    // Opened from a task's Brief tab: jump to the prompt it links to.
+    const shown = !!pv
+    useEffect(() => { if (task && shown) document.getElementById('fresh-prompt')?.scrollIntoView() }, [task, shown])
     return (
         <Stack style={{marginTop: 'var(--mantine-spacing-md)'}}>
             <Title order={5}>Built-in protocol and rules</Title>
@@ -312,7 +325,7 @@ function PromptsInfo({settings, protocol}: {settings: Record<string, string>; pr
                 <Text size="sm" weight={600}>BRIEF.md</Text>
                 {raw === "raw" ? <Code block>{pv.brief}</Code> : <Markdown>{pv.brief}</Markdown>}
                 <Text size="sm" weight={600}>Fresh prompt</Text>
-                <Code block>{pv.prompt}</Code>
+                <Code block id="fresh-prompt">{pv.prompt}</Code>
             </>}
         </Stack>
     )

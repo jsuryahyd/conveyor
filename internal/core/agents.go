@@ -18,6 +18,7 @@ type Agent struct {
 	Description string   `json:"description"`
 	Scope       string   `json:"scope"`
 	Model       string   `json:"model"`
+	Path        string   `json:"path"`   // absolute path of the agent file
 	Skills      []string `json:"skills"` // frontmatter `skills:`, comma separated; shown read-only on epic cards
 	// Resolved is the model id Model resolves to. Set by `conveyor agent list`, not ListAgents.
 	Resolved string `json:"resolved,omitempty"`
@@ -37,7 +38,7 @@ func scanAgents(dir, scope string) []Agent {
 		if fm["name"] == "" {
 			continue
 		}
-		out = append(out, Agent{Name: fm["name"], Description: fm["description"], Scope: scope, Model: fm["model"], Skills: splitList(fm["skills"])})
+		out = append(out, Agent{Name: fm["name"], Description: fm["description"], Scope: scope, Model: fm["model"], Path: f, Skills: splitList(fm["skills"])})
 	}
 	return out
 }
@@ -231,11 +232,10 @@ func (s *Service) SetTaskModel(key, model string) error {
 	return store.UpdateTask(s.DB, t)
 }
 
-// SetTaskDescription replaces the task's description. Once a run has seen the
-// old one, it also posts a system comment quoting it: the next run (or the
-// running one, at its Stop) receives it and re-checks its acceptance criteria,
-// and the human sees the edit in the thread.
-func (s *Service) SetTaskDescription(key, desc string) error {
+// SetTaskDescription replaces the task's description, keeping the old one in its history with who
+// edited it (by: "human", "agent:<KEY>" or "agent"). It posts no comment: the next run's start check
+// (brief.Precheck) tells the agent whether to re-read it, and the UI pages through the history.
+func (s *Service) SetTaskDescription(key, desc, by string) error {
 	t, err := store.GetTaskByKey(s.DB, key)
 	if err != nil {
 		return err
@@ -243,22 +243,7 @@ func (s *Service) SetTaskDescription(key, desc string) error {
 	if t.Description == desc {
 		return nil
 	}
-	old := t.Description
-	t.Description = desc
-	if err := store.UpdateTask(s.DB, t); err != nil {
-		return err
-	}
-	runs, err := store.ListRuns(s.DB, t.ID)
-	if err != nil || len(runs) == 0 {
-		return err
-	}
-	quoted := "> (empty)"
-	if strings.TrimSpace(old) != "" {
-		quoted = "> " + strings.ReplaceAll(strings.TrimSpace(old), "\n", "\n> ")
-	}
-	note := "The human edited the description; BRIEF.md has the new one. Re-read it and update your acceptance criteria to match.\n\nPrevious description:\n\n" + quoted
-	_, err = store.AddComment(s.DB, store.Comment{TaskID: t.ID, Author: store.AuthorSystem, Body: note})
-	return err
+	return store.SetTaskDescription(s.DB, t, desc, by)
 }
 
 // AddTaskRepo adds a registered repo to an existing task.
@@ -311,4 +296,47 @@ func splitList(v string) []string {
 		}
 	}
 	return out
+}
+
+// userAgentFile returns the cleaned path when it is an existing .md file directly in a user agents dir.
+func userAgentFile(path string) (string, error) {
+	p := filepath.Clean(path)
+	if d := filepath.Dir(p); filepath.Ext(p) != ".md" || (d != userAgentsDir() && d != geminiAgentsDir()) {
+		return "", fmt.Errorf("%s is not a user agent file", path)
+	}
+	if _, err := os.Stat(p); err != nil {
+		return "", err
+	}
+	return p, nil
+}
+
+// ReadAgent returns the raw text of a user-level agent file.
+func (s *Service) ReadAgent(path string) (string, error) {
+	p, err := userAgentFile(path)
+	if err != nil {
+		return "", err
+	}
+	b, err := os.ReadFile(p)
+	return string(b), err
+}
+
+// SaveAgent overwrites a user-level agent file. A ~/.claude/agents file also updates its ~/.gemini mirror when one exists.
+func (s *Service) SaveAgent(path, content string) error {
+	p, err := userAgentFile(path)
+	if err != nil {
+		return err
+	}
+	if fm, _ := claude.Frontmatter([]byte(content)); fm["name"] == "" {
+		return fmt.Errorf("agent needs frontmatter with a name")
+	}
+	if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+		return err
+	}
+	if filepath.Dir(p) == userAgentsDir() {
+		mirror := filepath.Join(geminiAgentsDir(), filepath.Base(p))
+		if _, err := os.Stat(mirror); err == nil {
+			return os.WriteFile(mirror, []byte(content), 0o644)
+		}
+	}
+	return nil
 }

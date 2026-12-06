@@ -1,8 +1,9 @@
 # Add login
 
-Key: CV-1A
-Labels: epic:os-4, epic_kind:build, repo:api, skill:grilling, skill:tdd
-Epic os-4 (root CV-1), stage build, flow 1. Load the epic skill and run `conveyor epic status CV-1` first.
+Conveyor key (local): CV-1A
+Jira: OS-9
+Labels: epic:os-4, epic_kind:build, jira:OS-9, repo:api, skill:grilling, skill:tdd
+Epic os-4 (root CV-1), stage build, flow 1. Do your step by the Kind rule (the epic skill is optional for a child), and skip `conveyor epic status` and `epic check` unless the task asks. Lead your summary with the answer to the latest human comment; leave checks of other tasks to the root.
 Kind build: write the failing test first, open one PR, cite the AC ids it covers. Never merge it.
 Load these skills before starting: grilling, tdd.
 
@@ -26,7 +27,7 @@ Next: wire up UI
 
 ## Recent runs
 
-- run 2: second line two
+- run 2 [failed]: second line two | error: exit 1: tests failed
 - run 3: third
 - run 4: fourth
 
@@ -48,6 +49,7 @@ conveyor task link <KEY> relates <OTHER>
 conveyor task parent <KEY> <PARENT>|--none   # re-parent; keys do not change
 conveyor task unlink <KEY> blocks <OTHER>
 conveyor task repo <KEY> add <REPO>          # attach another registered repo to a task (worktree appears on its next run)
+conveyor task message <KEY> "..." [--reply]  # tell another task's agent; it reads it on its next run (--reply: its answer comes back here)
 ```
 
 If this task depends on another task's unmerged PR, record it with `conveyor task link <THAT-KEY> blocks <KEY>` instead of a learning.
@@ -56,7 +58,8 @@ New tasks start in backlog; pass `--todo` to let the dispatcher launch them.
 
 ## Status block
 
-End every final reply with this block. Omit it to ask the human a question instead.
+End every final reply with this block, except a first-run Approach. Omit it to ask the human a question instead.
+Your final reply, with or without the block, is posted to the thread as your comment. `conveyor task comment` adds to this task's thread outside a reply, such as when an automation or background task woke you.
 Blocked on something only the human can do (install a tool, log in, make a decision)? Omit the block and ask: status: failed triggers an automatic retry.
 
 ```
@@ -70,6 +73,7 @@ criteria:
 - [ ] AC2 - why not
 learning: only a repo-wide trap (not specific to one task or feature) that cost you >10 min and is not in CLAUDE.md/SKILL.md/LEARNINGS.md. Name the file or command. Feature-level facts go in that feature's SKILL.md or a code comment, not here. Omit the line otherwise. (repeatable line)
 decision: what you chose — why; record one whenever you pick between options or the human states one (repeatable line; omit when none)
+finding: a fact nobody planned for that came to light from a review, CI, a test run or the human, and what it changed (source: review|CI|test|human) (repeatable line; omit when none)
 dispute: D<n> | one-line reason, when you think decision D<n> is a mistake; undispute: D<n> once resolved (repeatable lines)
 spawn: [todo] child task title | description with everything its agent needs (repeatable line; omit it entirely when there is nothing to spawn, never write a placeholder like "none"; [todo] is optional: the child starts once unblocked, else it waits in backlog)
 </conveyor>
@@ -81,6 +85,7 @@ spawn: [todo] child task title | description with everything its agent needs (re
 - Open at most one PR per repo.
 - Never push to the default branch.
 - The repo's CLAUDE.md, skills, commands and agents are the authority on how to work in it (build, test, commit, PR, changesets). Use them over your own defaults and over generic user-level skills; where they disagree with this brief, follow the repo, except for the worktree, PR and status block rules here.
+- Loop before `status: done`: when this run wrote code, have a subagent that has not seen your reasoning review the diff against this brief and the repo's conventions (the repo's reviewer or architect agent if it has one, else a general one), and have one exercise the change when it has behaviour to run. Fix what is valid; at most two rounds. No loop when the run only addresses PR review comments or makes a small fix to a nearly done task. Put what the loop found in your summary.
 - Start every comment or reply you post on a PR or issue with `ai agent: `.
 
 ## Older history

@@ -6,20 +6,21 @@ by measured waste in recent runs and records which ones are built.
 
 ## Built: the Stop completion gate
 
-`internal/hook/complete.go` (base from CV-84A; this task added the changeset and tests-after-edit checks). On the Stop of an `auto` run whose status block says `status: done`, the
+The checks live in `internal/harness` (CV-112D1): pure functions over a `Facts` snapshot (task, per-repo git facts, transcript tool uses, collect errors) returning `[]Gap`. `GitCollector` fills it via `git --no-optional-locks status --porcelain=v2`; `Facts.Refresh`, `Validate` and `Stale(harness.MaxAge)` (30s) manage it. `internal/hook/complete.go` only builds the Facts and renders the gaps. New deterministic checks go in `internal/harness` and are listed here. On the Stop of an `auto` run whose status block says `status: done`, the
 hook checks the facts below. If any fail, it prints `{"decision":"block","reason":...}`: Claude
 Code keeps the session going with the list as its next prompt, and the run stays `running`. Claude
 Code sets `stop_hook_active` on the retry's Stop; that one is never checked again (no loops). Each
 block records a `completion_check` event. A check that cannot run (PR refresh failed, git error, no
-transcript) is skipped, never failed.
+transcript) is skipped, never failed. A first-run Approach run (`approachRun`) is not checked at
+all: nothing is owed before the human acks, so the hook never asks it to commit, push or open a PR.
 
 Per task repo with a worktree:
 
 | Check | How | Only when |
 |---|---|---|
-| Worktree clean | `git status --porcelain` | always |
+| Worktree clean | `git status --porcelain=v2` | always |
 | Branch pushed | `HEAD == refs/remotes/origin/<branch>` | commits ahead of `origin/<default>` |
-| PR exists | task repo has a PR URL after the Stop's PR refresh | commits ahead; not prototype/research tasks |
+| PR exists | task repo has a PR URL after the Stop's PR refresh | commits ahead; not prototype/research tasks. A dirty worktree with none ahead gets "once committed, push and open a PR" instead, since the retry Stop is not re-checked |
 | Changeset added | `git diff --name-only base...HEAD` has a `.changeset/*.md` | repo has `.changeset/config.json` and the branch changes code files |
 | Repo CLAUDE.md loaded | `InstructionsLoaded` hook event (recorded as an `instructions_loaded` event) since the run started, or a `Read` of it in the transcript | repo that was changed |
 
@@ -27,8 +28,10 @@ Per run (transcript):
 
 | Check | How |
 |---|---|
-| Skills from the brief loaded | a `Skill` tool call per `skill:<name>` label, plus `epic` for epic tasks (`plugin:<name>` counts) |
+| Skills from the brief loaded | a `Skill` tool call per `skill:<name>` label, plus `epic` for the epic root only (a child's brief line carries its rules) (`plugin:<name>` counts) |
 | Tests ran after the last code edit | no `Edit`/`Write` of a code file after the last Bash command containing test/build/vet/lint/tsc/check/make |
+
+Every harness change adds an attempt row (with a prediction) to `docs/harness-ledger.md`; conveyor-doctor fills in the observed result.
 
 ## Measurements (last 120 auto sessions, 458 `done` runs in the DB, 2026-11-06)
 
@@ -51,7 +54,7 @@ Per run (transcript):
 |---|---|---|---|---|---|
 | 1 | Stop RTK deny-and-retry: `~/.claude/rtk-shims/rtk-hook-deny-wrapper.sh` turns every RTK rewrite into a denied call plus a retry, the largest waste measured. Re-test whether Claude Code now applies `updatedInput`; if so, go back to plain `rtk hook claude`. Otherwise limit the wrapper to rewrites that save real output (git, test runners), not `cat`/`ls`/`sed` | user config, not this repo | none | none | for the human |
 | 2 | Completion gate: clean, pushed, PR, CLAUDE.md, skills | Stop | 3-4 git calls, only on `done` | low: skipped when it can't run, one round only | built (CV-84A) |
-| 3 | Tests after the last code edit | Stop (gate) | transcript scan, already read | medium: keyword heuristic; edits via `sed -i` are missed | built |
+| 3 | Tests after the last code edit | Stop (gate) | transcript scan, already read | low with the repo's `check_command` set (Settings → Repos, `conveyor repo check`): only Bash calls containing it count, for any task repo; medium without it (keyword fallback); edits via `sed -i` are missed | built |
 | 4 | Changeset present | Stop (gate) | one `git diff` | medium: changes that need no release; the message says to explain in the summary | built |
 | 5 | Per-run waste metrics (hook denials, re-reads, duplicate commands, large results) saved on the run at Stop, shown by `task show --runs` and read by conveyor-doctor | Stop | transcript scan | none (measurement, never blocks) | built (CV-88A): runs `hook_denials`, `rereads`, `dup_bash`, `big_results` |
 | 6 | Edits outside the task's worktrees | Claude Code's own `permissions.blockWritesOutsideWorkingDirectories` in the launch settings, not a hook; `additionalDirectories` allows `/tmp` (scratchpad), `$TMPDIR`, `~/.claude/projects` (memory) and `~/.claude/plans`. Resumes pass `--add-dir` again (a resumed session forgets it). Bash writes are not covered | none | low | built (CV-88B) |
@@ -61,3 +64,5 @@ Per run (transcript):
 | 10 | Re-read of an unchanged large doc | PreToolUse on Read | stat + per-session state | medium: context compaction drops earlier reads | not planned until 5 measures it per run |
 | 11 | Push to the default branch | PreToolUse (Bash) | regex | low | not planned: 0 occurrences, branch protection covers it |
 | 12 | Missing status block | Stop | none | high: a missing block is how agents ask questions | not planned |
+| 13 | Skill preflight: every `skill:*` label must resolve through `core.ListSkills` for the task's repos (+ `~/.claude`); otherwise the task goes todo → needs_you with a system comment naming the skill, before any run starts. Namespaced `plugin:skill` labels are skipped (plugin skills are not scanned) | `launchTodo` (`internal/dispatch`) | one directory scan per todo task with skill labels | low | built (CV-112D5) |
+| 14 | Model provenance: `runs.model` is the model resolved at launch (task `--model`, else the agent's, else `default_model`), shown by `task show --runs`. `conveyor harness models` groups finished runs by (runner, model); `conveyor harness grade RUNNER GRADE` gives the model for easy/medium/hard (`internal/harness/models.go`); `conveyor harness stale --current MODEL` lists ledger rows written by another model | launch (`internal/dispatch`), read by `spec` and conveyor-doctor | one column | none (measurement, never blocks) | built (CV-112D13) |

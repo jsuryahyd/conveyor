@@ -24,6 +24,8 @@ type Service struct {
 	// Bin is the conveyor CLI the hooks call; empty means this executable.
 	// The desktop app must set it: its own executable is the GUI, not the CLI.
 	Bin string
+	// TermLive reports whether the task key has an attached terminal open; Conveyor then leaves its session alone. Nil means none.
+	TermLive func(key string) bool
 }
 
 // NewTaskInput describes a task to create. Repos are registered repo names;
@@ -355,21 +357,27 @@ func (s *Service) endRuns(runs []store.Run) error {
 		}
 	}
 	for _, r := range runs {
-		s.endSession(r)
+		s.endSession(r, true) // explicit stop/move: the user asked
 	}
 	return nil
 }
 
-// endSession stops and removes the run's background session (best effort) with the runner it started with.
-func (s *Service) endSession(r store.Run) {
+// endSession stops and removes the run's background session (best effort); unless force, an attached terminal keeps it alive with the runner it started with.
+func (s *Service) endSession(r store.Run, force bool) {
 	if r.BgID == nil {
 		return
 	}
 	t, _ := store.GetTask(s.DB, r.TaskID)
+	if !force && s.SessionHeld(t.Key) {
+		return
+	}
 	bgRunner := s.RunnerForRun(r, t)
 	bgRunner.Stop(context.Background(), *r.BgID)
 	bgRunner.Remove(context.Background(), *r.BgID)
 }
+
+// SessionHeld reports whether a terminal is attached to the task's session, so Conveyor must not end it.
+func (s *Service) SessionHeld(key string) bool { return s.TermLive != nil && s.TermLive(key) }
 
 // RunnerForTask returns the appropriate runner backend for a task.
 func (s *Service) RunnerForTask(t store.Task) runner.Runner {
@@ -409,7 +417,7 @@ func (s *Service) CleanupSessions(taskID int64) {
 	for _, r := range runs {
 		if r.BgID != nil && !seen[*r.BgID] {
 			seen[*r.BgID] = true
-			s.endSession(r)
+			s.endSession(r, false)
 		}
 	}
 }

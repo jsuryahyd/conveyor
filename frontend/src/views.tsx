@@ -1,11 +1,11 @@
 import {lazy, Ref, Suspense, useEffect, useRef, useState} from 'react'
-import {ActionIcon, Anchor, Badge, Box, Breadcrumbs, CloseButton, Code, CopyButton, Divider, Kbd, Paper, Popover, TextInput, Timeline, Title, Tooltip} from '@mantine/core'
+import {ActionIcon, Anchor, Badge, Box, Breadcrumbs, CloseButton, Code, CopyButton, Divider, Kbd, Paper, Popover, Tabs, TextInput, Timeline, Title, Tooltip} from '@mantine/core'
 import {Button, Clickable, ClickableCode, Group, Modal, Stack, Text} from './ui'
 import {useLocalStorage} from '@mantine/hooks'
-import {IconAbc, IconSitemap, IconArrowDown, IconArrowUp, IconClock, IconFlame, IconHash, IconPencil, IconSearch, IconTerminal, IconX, IconLayoutSidebarRightCollapse, IconLayoutSidebarRightExpand, IconMessage, IconPlayerPlay} from '@tabler/icons-react'
-import {Actions, GetTask, QueueStatus, RunLog, SendQueuedNow, SetTaskDescription, Stop, TakeQueuedComment, TermStart} from '../wailsjs/go/ui/App'
+import {IconAbc, IconSitemap, IconArrowDown, IconArrowUp, IconClock, IconFlame, IconHash, IconPencil, IconSearch, IconTerminal, IconX, IconLayoutSidebarRightCollapse, IconLayoutSidebarRightExpand, IconMessage, IconPlayerPlay, IconRepeat} from '@tabler/icons-react'
+import {Actions, GetTask, PreviewBrief, QueueStatus, RunLog, SendQueuedNow, SetTaskDescription, Stop, TakeQueuedComment, TermStart} from '../wailsjs/go/ui/App'
 import {core, store, ui} from '../wailsjs/go/models'
-import {Card, CommentBox, Message, Nav, StatusBadge, Time, View, errMsg} from './components'
+import {Card, CommentBox, Edits, Message, Nav, StatusBadge, Time, View, errMsg} from './components'
 import {Markdown, MarkdownEditor, TaskKey} from './markdown'
 import {Decisions} from './decisions'
 import {Relations} from './relations'
@@ -191,14 +191,14 @@ export function TaskPreview({k, onClose, nav}: {k: string; onClose: () => void; 
     )
 }
 
-type Item = {t: string; run?: store.Run; comment?: store.Comment}
+type Item = {t: string; run?: store.Run; comment?: store.Comment; check?: store.Event}
 
 const Criteria = ({text}: {text: string}) => <Markdown>{text}</Markdown>
 
 const secs = (n: number) => (n < 60 ? n + 's' : Math.floor(n / 60) + 'm ' + (n % 60) + 's')
 
-/** Chat log of a run's Claude session: polls while the run is active, once on demand after. onStop, when given, offers a confirmed "Stop run" link beside the timer. */
-function SessionLog({run, onStop}: {run: store.Run; onStop?: () => void}) {
+/** Chat log of a run's Claude session: polls while the run is active, once on demand after. onStop, when given, offers a confirmed "Stop run" link beside the timer; onTerm an unconfirmed "Open terminal" link. */
+function SessionLog({run, onStop, onTerm}: {run: store.Run; onStop?: () => void; onTerm?: () => void}) {
     const active = run.status === 'launching' || run.status === 'running'
     const [open, setOpen] = useState(false)
     const [entries, setEntries] = useState<core.RunLog['entries']>([])
@@ -230,6 +230,7 @@ function SessionLog({run, onStop}: {run: store.Run; onStop?: () => void}) {
                     <span className="pulse"/>
                     {/* Fixed parts never shrink/wrap; only the last-tool text below takes the remaining space and truncates. */}
                     <Text size="sm" style={{flexShrink: 0, whiteSpace: 'nowrap'}}>Working · {secs(Math.max(0, Math.round((now - Date.parse(run.started_at)) / 1000)))}</Text>
+                    {onTerm && <Anchor component="button" size="sm" underline="hover" style={{flexShrink: 0, whiteSpace: 'nowrap'}} onClick={onTerm}>Open terminal</Anchor>}
                     {onStop && (
                         <Popover withArrow shadow="md" position="bottom-start">
                             <Popover.Target><Anchor component="button" size="sm" underline="hover" style={{flexShrink: 0, whiteSpace: 'nowrap'}}>Stop run</Anchor></Popover.Target>
@@ -260,14 +261,17 @@ function SessionLog({run, onStop}: {run: store.Run; onStop?: () => void}) {
     )
 }
 
-/** The task description; the pencil edits it in any status (an edit after a run posts a system comment quoting the old text). */
+/** The task description; the pencil edits it in any status, the pager shows earlier versions (dashed border; not persisted). */
 function Description({t, reload}: {t: store.Task; reload: () => void}) {
     const [draft, setDraft] = useState<string | null>(null)
     const [busy, setBusy] = useState(false)
+    const [ver, setVer] = useState<number | null>(null) // null shows the current description
+    const old = ver === null ? undefined : t.description_edits?.[ver]
+    const body = old ? old.body : t.description
     if (draft !== null) {
         const save = () => {
             setBusy(true)
-            SetTaskDescription(t.key, draft).then(() => { setDraft(null); reload() }).catch(errMsg).finally(() => setBusy(false))
+            SetTaskDescription(t.key, draft).then(() => { setDraft(null); setVer(null); reload() }).catch(errMsg).finally(() => setBusy(false))
         }
         return (
             <Stack gap={4}>
@@ -277,11 +281,14 @@ function Description({t, reload}: {t: store.Task; reload: () => void}) {
         )
     }
     return (
-        <Paper withBorder p="md" radius="md" pos="relative">
-            <ActionIcon variant="subtle" color="gray" size="sm" pos="absolute" top={8} right={8} aria-label="Edit description" onClick={() => setDraft(t.description)}>
-                <IconPencil size={14}/>
-            </ActionIcon>
-            <Markdown c={t.description ? undefined : 'dimmed'}>{t.description || '(no description)'}</Markdown>
+        <Paper withBorder p="md" radius="md" pos="relative" style={old ? {borderStyle: 'dashed'} : undefined}>
+            <div style={{position: 'absolute', top: 8, right: 8, display: 'flex', alignItems: 'center', gap: 4}}>
+                {!!t.description_edits?.length && <Edits edits={t.description_edits} i={ver} setI={setVer}/>}
+                <ActionIcon variant="subtle" color="gray" size="sm" aria-label="Edit description" onClick={() => setDraft(t.description)}>
+                    <IconPencil size={14}/>
+                </ActionIcon>
+            </div>
+            <Markdown c={body ? undefined : 'dimmed'}>{body || '(no description)'}</Markdown>
         </Paper>
     )
 }
@@ -295,7 +302,8 @@ export function TaskPage({k, nav, height = 'calc(100vh - 2 * var(--mantine-spaci
     // A question is answered in the session itself: needs_you offers a way into the live session's terminal.
     const needsYou = d?.task.status === 'needs_you'
     const {data: queue} = useData(() => QueueStatus(), [d?.comments.length, d?.runs.length])
-    const {data: actions} = useData(() => needsYou ? Actions(k) : Promise.resolve([]), [k, needsYou, d?.runs.length])
+    const live = ['launching', 'running'].includes(d?.runs[d.runs.length - 1]?.status ?? '')
+    const {data: actions} = useData(() => needsYou || live ? Actions(k) : Promise.resolve([]), [k, needsYou, live, d?.runs.length])
     const runs = d?.runs ?? []
     const latest = runs[runs.length - 1]
     const isAgy = latest?.runner === 'agy' || d?.task.runner === 'agy'
@@ -307,6 +315,8 @@ export function TaskPage({k, nav, height = 'calc(100vh - 2 * var(--mantine-spaci
     // Floating twin: opens the terminal too; scrollIntoView 'nearest' is a no-op when the inline button is already visible.
     const floatingAnswer = needsYou && attach && <Button variant="secondary" size="sm" compact icon={<IconTerminal size={14}/>}
         onClick={() => { open(); document.getElementById('answer-inline')?.scrollIntoView({behavior: 'smooth', block: 'nearest'}) }}>{termLabel}</Button>
+    // Live run: attach without ending it; an error only toasts, the run is never touched.
+    const watch = !needsYou && live && !isAgy && attach?.kind === 'attach' ? open : undefined
     if (error) return <Text tone="danger">{error}</Text>
     if (!d) return <Text tone="muted">Loading…</Text>
     const t = d.task
@@ -317,6 +327,7 @@ export function TaskPage({k, nav, height = 'calc(100vh - 2 * var(--mantine-spaci
     const items: Item[] = [
         ...d.runs.map((run): Item => ({t: run.started_at, run})),
         ...d.comments.map((comment): Item => ({t: comment.created_at, comment})),
+        ...(d.checks ?? []).map((check): Item => ({t: check.created_at, check})),
     ].sort((a, b) => (a.t < b.t ? -1 : a.t > b.t ? 1 : a.run ? -1 : 1))
     const runNo = new Map(d.runs.map((r, i) => [r.id, i + 1]))
     return (
@@ -341,10 +352,9 @@ export function TaskPage({k, nav, height = 'calc(100vh - 2 * var(--mantine-spaci
                 <ScrollBox floating={floatingAnswer}>
                     <Stack>
                         <WatchedTitle onGone={setTitleGone}>{t.title}</WatchedTitle>
-                        <Decisions k={t.key}/>
                         <Description t={t} reload={reload}/>
                         <Relations k={t.key} status={t.status} rel={d.relations} nav={nav} reload={reload}/>
-                        {latest?.criteria && <><Title order={5}>Acceptance criteria</Title><Criteria text={latest.criteria}/></>}
+                        <DetailTabs k={t.key} criteria={latest?.criteria} nav={nav}/>
                         <Title order={5}>Thread</Title>
                         <Timeline bulletSize={24} lineWidth={2}>
                             {items.map(it => it.run ? (
@@ -355,8 +365,15 @@ export function TaskPage({k, nav, height = 'calc(100vh - 2 * var(--mantine-spaci
                                             <Tooltip label={copied ? 'Copied' : `Click to copy ${sid}`}><ClickableCode onActivate={copy}>{sid.slice(0, 8)}</ClickableCode></Tooltip>
                                         )}</CopyButton> · </>)(it.run.session_id)}{it.run.api_calls} calls · {fmtK(it.run.ctx_peak)} peak · {fmtDuration(it.run.started_at, it.run.ended_at)} · <Time iso={it.run.started_at}/>
                                     </Text>
-                                    <SessionLog run={it.run} onStop={it.run.kind !== 'interactive' ? stop : undefined}/>
+                                    <SessionLog run={it.run} onStop={it.run.kind !== 'interactive' ? stop : undefined} onTerm={it.run === latest && it.run.kind !== 'interactive' ? watch : undefined}/>
                                     {it.run === latest && answer && <Box mt="xs">{answer}</Box>}
+                                </Timeline.Item>
+                            ) : it.check ? (
+                                // Stop hook's completion check sent the session back to work; its reply was held, so say why here.
+                                <Timeline.Item key={'e' + it.check.id} bullet={<IconRepeat size={12}/>}
+                                               title={`Run ${runNo.get([...d.runs].reverse().find(r => r.started_at <= it.check!.created_at)?.id ?? 0) ?? '?'} · completion check sent the session back`}>
+                                    <Text size="xs" tone="muted">The run tried to finish, but Conveyor found work left; that reply was held and the session kept going. <Time iso={it.check.created_at}/></Text>
+                                    <Box component="ul" m={0} pl="md">{it.check.detail.split('; ').map((g, i) => <li key={i}><Text size="xs">{g}</Text></li>)}</Box>
                                 </Timeline.Item>
                             ) : (
                                 <Timeline.Item key={'c' + it.comment!.id} bullet={<IconMessage size={12}/>}>
@@ -385,6 +402,34 @@ export function TaskPage({k, nav, height = 'calc(100vh - 2 * var(--mantine-spaci
     )
 }
 
+/** Acceptance criteria, decisions and brief as tabs. keepMounted={false} unmounts hidden panels, so each fetches only while shown and its DOM is freed on switch. */
+function DetailTabs({k, criteria, nav}: {k: string; criteria?: string; nav: Nav}) {
+    return (
+        <Tabs defaultValue={criteria ? 'criteria' : 'decisions'} keepMounted={false}>
+            <Tabs.List mb="xs">
+                {criteria && <Tabs.Tab value="criteria">Acceptance criteria</Tabs.Tab>}
+                <Tabs.Tab value="decisions">Decisions &amp; Findings</Tabs.Tab>
+                <Tabs.Tab value="brief">Brief</Tabs.Tab>
+            </Tabs.List>
+            {criteria && <Tabs.Panel value="criteria"><Criteria text={criteria}/></Tabs.Panel>}
+            <Tabs.Panel value="decisions"><Decisions k={k}/></Tabs.Panel>
+            <Tabs.Panel value="brief"><Brief k={k} nav={nav}/></Tabs.Panel>
+        </Tabs>
+    )
+}
+
+/** BRIEF.md as the next launch would write it (brief.Build, the same renderer as the file), plus a link to the prompt preview in Settings. */
+function Brief({k, nav}: {k: string; nav: Nav}) {
+    const {data, error} = useData(() => PreviewBrief(k), [k])
+    if (error) return <Text tone="danger">{error}</Text>
+    return (
+        <Stack gap="xs">
+            <Anchor size="sm" component="button" style={{alignSelf: 'start'}} onClick={() => nav({name: 'settings', label: 'Prompts', task: k})}>Show the launch prompt</Anchor>
+            {data ? <Markdown>{data.brief}</Markdown> : <Text tone="muted">Loading…</Text>}
+        </Stack>
+    )
+}
+
 /** Task title that reports whether it has scrolled out of view (IntersectionObserver accounts for the ScrollBox's overflow clipping). */
 function WatchedTitle({children, onGone}: {children: React.ReactNode; onGone: (gone: boolean) => void}) {
     const el = useRef<HTMLHeadingElement>(null)
@@ -410,6 +455,21 @@ function ScrollBox({children, floating}: {children: React.ReactNode; floating?: 
         return () => ro.disconnect()
     }, [])
     const go = (top: number) => el.current?.scrollTo({top, behavior: 'smooth'})
+    // Cmd+Up/Down jump to top/bottom unless a field is focused or another handler claimed the key.
+    // refactor: fold into one hotkey registry with App.tsx's onKey.
+    useEffect(() => {
+        const onKey = (e: KeyboardEvent) => {
+            if (!e.metaKey || e.shiftKey || e.altKey || e.ctrlKey || e.defaultPrevented) return
+            if (e.key !== 'ArrowUp' && e.key !== 'ArrowDown') return
+            if ((e.target as HTMLElement).closest('input,textarea,select,[contenteditable]:not([contenteditable="false"])')) return
+            const dlg = document.querySelector('[role=dialog]') // a modal (e.g. TaskPreview) owns the key; the page under it stays put
+            if (dlg && !dlg.contains(el.current)) return
+            e.preventDefault()
+            go(e.key === 'ArrowUp' ? 0 : el.current!.scrollHeight)
+        }
+        window.addEventListener('keydown', onKey)
+        return () => window.removeEventListener('keydown', onKey)
+    }, [])
     return (
         <Box pos="relative" style={{flex: 1, minHeight: 0}}>
             <Box ref={el} onScroll={update} h="100%" pr="xs" style={{overflowY: 'auto'}}>{children}</Box>

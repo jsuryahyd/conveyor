@@ -12,11 +12,13 @@ import (
 	"log"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/JayaSuryaOolio/conveyor/internal/core"
 	"github.com/JayaSuryaOolio/conveyor/internal/store"
+	"github.com/JayaSuryaOolio/conveyor/internal/workspace"
 	"github.com/robfig/cron/v3"
 )
 
@@ -93,7 +95,9 @@ type action struct {
 	TaskStatus  string   `json:"task_status"`
 	TaskKey     string   `json:"task_key"`
 	Body        string   `json:"body"`
-	Args        []string `json:"args"`
+	// PRReview marks a comment action as PR review feedback (core.SourcePRReview), so the task's session starts fresh.
+	PRReview bool     `json:"pr_review"`
+	Args     []string `json:"args"`
 }
 
 // precheck runs `sh -c script`. ok is false when it exits non-zero; out is stdout (≤ 8 KB).
@@ -197,16 +201,16 @@ func (act action) run(ctx context.Context, svc *core.Service, name, kind, out, k
 		}
 		return res, nil
 	case "prune":
-		t, l, err := store.PruneClosed(svc.DB, 7*24*time.Hour, time.Now())
-		if err != nil {
-			return "", err
-		}
-		return fmt.Sprintf("pruned %d tasks, %d slack links", t, l), nil
+		return pruneClosed(svc, 7*24*time.Hour, time.Now())
 	case "comment":
 		if key == "" || act.Body == "" {
 			return "", errors.New("comment needs task_status or task_key, and body")
 		}
-		if _, err := svc.AddComment(key, store.AuthorSystem, sub(act.Body), core.FollowUp); err != nil {
+		source := ""
+		if act.PRReview {
+			source = core.SourcePRReview
+		}
+		if _, err := svc.AddCommentVia(key, store.AuthorSystem, source, sub(act.Body), core.FollowUp); err != nil {
 			return "", err
 		}
 		return "commented on " + key, nil
@@ -353,7 +357,7 @@ var Templates = map[string]store.Automation{
 		Schedule:   "*/15 * * * *",
 		Precheck:   `gh pr view "$CONVEYOR_TASK_PR" --json reviews,comments --jq '[.reviews[],.comments[]] | map(select(.updatedAt > env.SINCE)) | length' | grep -qv '^0$'`,
 		ActionKind: "comment",
-		ActionArg:  `{"task_status":"review","body":"New PR review comments since the last sweep. Address them, push, and reply on the PR threads."}`,
+		ActionArg:  `{"task_status":"review","pr_review":true,"body":"New PR review comments since the last sweep. Address them, push, and reply on the PR threads."}`,
 		Enabled:    true,
 	},
 	"prune-closed": {
@@ -387,4 +391,55 @@ func seedBuiltins(svc *core.Service) error {
 		}
 	}
 	return store.SetSetting(svc.DB, "seeded_prune_closed", "1")
+}
+
+// pruneClosed soft-deletes every done/cancelled task last updated before at-olderThan, except those
+// carrying the archived label, which keep their row but lose their workspace. Then workspace.Sync
+// removes the folders of soft-deleted tasks; a dirty one stays and is retried on the next run.
+func pruneClosed(svc *core.Service, olderThan time.Duration, at time.Time) (string, error) {
+	cutoff := at.Add(-olderThan).UTC().Format(time.RFC3339)
+	ts, err := store.ListTasks(svc.DB, store.StatusDone, store.StatusCancelled)
+	if err != nil {
+		return "", err
+	}
+	all, err := store.ListTasks(svc.DB)
+	if err != nil {
+		return "", err
+	}
+	// A closed task with an open descendant stays: deleting it would orphan the open children.
+	parent := map[int64]*int64{}
+	for _, t := range all {
+		parent[t.ID] = t.ParentID
+	}
+	hasOpen := map[int64]bool{}
+	for _, t := range all {
+		if t.Status == store.StatusDone || t.Status == store.StatusCancelled {
+			continue
+		}
+		for p := t.ParentID; p != nil && !hasOpen[*p]; p = parent[*p] {
+			hasOpen[*p] = true
+		}
+	}
+	var del []int64
+	kept := 0
+	for _, t := range ts {
+		if t.UpdatedAt >= cutoff || hasOpen[t.ID] {
+			continue
+		}
+		if !slices.Contains(t.Labels, store.LabelArchived) {
+			del = append(del, t.ID)
+		} else if err := workspace.Remove(svc.DB, svc.Home, t, false); err != nil {
+			log.Printf("prune %s: keep workspace: %v", t.Key, err)
+			kept++
+		}
+	}
+	n, l, err := store.DeleteTasks(svc.DB, del, at)
+	if err != nil {
+		return "", err
+	}
+	k, err := workspace.Sync(svc.DB, svc.Home)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("pruned %d tasks, %d slack links, %d dirty workspaces kept", n, l, kept+k), nil
 }

@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -175,9 +176,26 @@ func TestExampleApps(t *testing.T) {
 	for _, app := range apps {
 		names[app.File] = true
 	}
-	for _, expected := range []string{"acli", "review-webhooks", "graft", "vscode", "nautilus"} {
+	for _, expected := range []string{"acli", "review-webhooks", "graft", "vscode", "nautilus", "pr-check"} {
 		if !names[expected] {
 			t.Errorf("missing expected example app: %s", expected)
 		}
+	}
+}
+
+func TestActionsEnv(t *testing.T) {
+	t.Setenv("CONVEYOR_ACTIONS", "")
+	env, err := actionsEnv("a", "x")
+	if err != nil || !slices.Contains(env, "CONVEYOR_ACTIONS=a/x") {
+		t.Fatal(env, err)
+	}
+	t.Setenv("CONVEYOR_ACTIONS", "a/x")
+	env, err = actionsEnv("b", "y")
+	if err != nil || !slices.Contains(env, "CONVEYOR_ACTIONS=a/x,b/y") {
+		t.Fatal(env, err)
+	}
+	t.Setenv("CONVEYOR_ACTIONS", "a/x,b/y")
+	if _, err = actionsEnv("a", "x"); err == nil {
+		t.Fatal("re-entering a/x must fail")
 	}
 }

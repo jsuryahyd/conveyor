@@ -13,25 +13,25 @@ No agent merges a PR, in any form, ever. The human always merges. (`gh pr merge`
 
 ## State
 
-You remember nothing between runs. **Start every run with `conveyor epic status ROOT --json`** (ROOT is the root key from your brief). If it shows no flow while the stage is `decide` or later, tell the human: `conveyor epic restart ROOT` starts flow 1. That is the state: flow, stage, tasks, PRs, AC coverage and the recent audit tail. STATE.md in the workspace is only a scratchpad.
+You remember nothing between runs. **A root run starts with `conveyor epic status ROOT --json`** (ROOT is the root key from your brief). If it shows no flow while the stage is `decide` or later, tell the human: `conveyor epic restart ROOT` starts flow 1. That is the state: flow, stage, tasks, PRs, AC coverage and the recent audit tail. STATE.md in the workspace is only a scratchpad.
 
-Then run `conveyor epic check ROOT` and fix what it prints (`--fix` repairs labels only). Run it again before your status block.
+Then a root run runs `conveyor epic check ROOT` and fixes what it prints (`--fix` repairs labels only), and again before its status block. A child run skips both unless its task asks for them: they cost calls and say nothing about your task.
 
 ## Which run are you?
 
 - **Root run** (your task has the bare `epic` label): you drive the stages below.
-- **Child run** (you have `epic:<name>` but not `epic`): do your step by the `Kind` rule in your brief, record the outcome where the rule says, end with the status block. Do not change stage labels or other tasks.
+- **Child run** (you have `epic:<name>` but not `epic`): do your step by the `Kind` rule in your brief, record the outcome where the rule says, end with the status block. Do not change stage labels or other tasks. Open your summary with the answer to the latest human comment, before any epic detail. If you did run `epic check` and it flags other tasks, do not report that in your summary or try to fix it: record it with `conveyor epic log ROOT "<finding>"` for the root run.
 
 ## Stage loop (root run)
 
-The stage is the root's `epic_stage:<stage>` label; none means `chart`. Move it with `conveyor task label ROOT set epic_stage:<next>`, never by adding a second one. The planner adapter (`planners/<name>.md`, from `epic_planner:<name>`, default `wayfinder`) says how to write the map and create tickets.
+The stage is the root's `epic_stage:<stage>` label; none means `chart`. Move it with `conveyor task label ROOT set epic_stage:<next>`, never by adding a second one. The planner adapter (`planners/<name>.md`, from the root's `playbook:<name>` label; none or `default` means `wayfinder`) says how to write the map and create tickets. A planner is a playbook: any task can carry `playbook:<name>` (none means `default`: architect, implement, review), and the brief names the file to follow.
 
 | Stage | Do | Move on when |
 |---|---|---|
 | `chart` | Grill the human on the destination and the acceptance criteria. Write the map into the root's description (`conveyor task set ROOT --desc ...`): Destination, `## Acceptance criteria` as AC1, AC2, ..., Decisions so far, Not yet specified, Out of scope. Create the decision tickets (`epic_kind:grilling`, `prototype` or `research`) and their `blocks` links. Ask with `AskUserQuestion`: Conveyor's hook posts the questions to the root's thread as an agent comment. | Map and AC written. Then the **gate**. |
 | gate | End the run in `needs_you` with the plan summarised in the status block (omit the block to ask). The human approves with the Approve button, `approve` comment or `conveyor epic approve ROOT`, which moves the stage to `decide`. With `epic_gate:off` there is no stop: set `decide` yourself. | Approved |
 | `decide` | Move decision tickets to `todo`; the dispatcher runs the frontier. Read each resolution and add tickets it calls for. | No open grilling, prototype or research child |
-| `spec` | Write the spec (link it from the root). Create `epic_kind:build` sub-tasks: exactly one repo, `repo:<name>`, an agent, the AC ids they cover in the description, a link to the spec, `skill:<name>` labels if useful, `blocks` links for order. Move them to `todo`. | Build tickets exist |
+| `spec` | Write the spec (link it from the root). Create `epic_kind:build` sub-tasks: exactly one repo, `repo:<name>`, an agent, the AC ids they cover in the description, a link to the spec, `skill:<name>` labels if useful, `blocks` links for order. Add the `stack` label (`conveyor task label KEY add stack`) to a child with blockers, so it starts as soon as they are in review, on their branches, instead of waiting for their PRs to merge. Leave it off only when the child must build on merged code (for example after a deploy). Grade each build child easy, medium or hard (hard: cross-module, security or migration work; easy: a contained change with a clear test) and set `--model $(conveyor harness grade <runner> <grade>)` on `task new`, where runner is the child's own, else the parent's, else `default_runner`. The model is set at creation only. Move them to `todo`. | Build tickets exist |
 | `build` | Nothing to do while children run; you are woken when the last open child settles. Unstick failed or `needs_you` children by commenting on them. | Every build child done or cancelled |
 | `verify` | Check every AC against the merged work. Tick an AC only with evidence (PR, test or commit). Record the evidence with `conveyor epic log ROOT "<AC: PR/test/commit>"`. Gaps become new build tickets and the stage goes back to `build`. | All AC met |
 | `done` | `conveyor task move ROOT done`. | |

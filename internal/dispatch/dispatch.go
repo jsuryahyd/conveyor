@@ -23,6 +23,7 @@ import (
 	"github.com/JayaSuryaOolio/conveyor/internal/claude"
 	"github.com/JayaSuryaOolio/conveyor/internal/core"
 	"github.com/JayaSuryaOolio/conveyor/internal/gh"
+	"github.com/JayaSuryaOolio/conveyor/internal/harness"
 	"github.com/JayaSuryaOolio/conveyor/internal/hook"
 	"github.com/JayaSuryaOolio/conveyor/internal/jira"
 	"github.com/JayaSuryaOolio/conveyor/internal/runner"
@@ -148,6 +149,9 @@ func (d *Dispatcher) Tick(ctx context.Context) error {
 	d.ensureWebhook()
 	d.tickAutomations(ctx)
 	d.wakeEpics()
+	if err := d.Svc.TickReplies(); err != nil {
+		d.logf("replies: %v", err)
+	}
 	return d.launchTodo(ctx)
 }
 
@@ -282,7 +286,7 @@ func (d *Dispatcher) reap(ctx context.Context) error {
 			(task.Status == store.StatusCancelled || task.Status == store.StatusDone ||
 				(task.Status != store.StatusRunning && (a.State == "done" || a.State == "stopped")))
 		if stale {
-			if task.Status == store.StatusCancelled || task.Status == store.StatusDone {
+			if (task.Status == store.StatusCancelled || task.Status == store.StatusDone) && !d.Svc.SessionHeld(task.Key) {
 				bgRunner.Stop(ctx, *r.BgID)
 			}
 			ok = false
@@ -535,26 +539,40 @@ func (d *Dispatcher) launchTodo(ctx context.Context) error {
 		if busy[t.ID] {
 			continue
 		}
-		if store.IsEpic(t) { // an epic waits while its sub-tasks run (R6)
+		pending, err := store.UnconsumedComments(d.Svc.DB, t.ID)
+		if err != nil {
+			return err
+		}
+		// an epic waits while its sub-tasks run (R6), unless a human comment is pending: a question must not sit until the children settle
+		if store.IsEpic(t) && !slices.ContainsFunc(pending, func(c store.Comment) bool { return c.Author == "human" }) {
 			if wait, err := store.EpicHasActiveChildren(d.Svc.DB, t); err != nil {
 				return err
 			} else if wait {
 				continue
 			}
 		}
-		if blockers, err := store.OpenBlockers(d.Svc.DB, t.ID); err != nil {
+		if blockers, err := harness.OpenBlockers(d.Svc.DB, t); err != nil {
 			return err
 		} else if len(blockers) > 0 {
 			continue
 		}
-		pending, err := store.UnconsumedComments(d.Svc.DB, t.ID)
-		if err != nil {
-			return err
-		}
 		if n := len(pending); n > 0 && d.now().Sub(parseTime(pending[n-1].CreatedAt)) < debounce && !slices.ContainsFunc(pending, func(c store.Comment) bool { return c.SendNow }) {
 			continue
 		}
+		if missing := d.missingSkills(t); len(missing) > 0 {
+			note := fmt.Sprintf("Skill(s) not found in the task's repos or ~/.claude: %s. Fix the skill:* label or add the skill, then move the task to todo.", strings.Join(missing, ", "))
+			if _, err := store.AddComment(d.Svc.DB, store.Comment{TaskID: t.ID, Author: store.AuthorSystem, Body: note}); err != nil {
+				return err
+			}
+			if _, err := store.UpdateTaskStatus(d.Svc.DB, t.ID, store.StatusNeedsYou, store.ActorSystem); err != nil {
+				return err
+			}
+			continue
+		}
 		run, err := d.start(ctx, t, pending)
+		if errors.Is(err, errHeld) {
+			continue
+		}
 		if err != nil {
 			d.logf("launch %s: %v", t.Key, err)
 			if ferr := d.fail(t, run, err); ferr != nil {
@@ -567,14 +585,59 @@ func (d *Dispatcher) launchTodo(ctx context.Context) error {
 	return nil
 }
 
+// missingSkills lists the task's skill:* labels that no repo or user skill provides.
+// Namespaced names (plugin:skill) are skipped: plugin skills are not scanned.
+func (d *Dispatcher) missingSkills(t store.Task) []string {
+	var want []string
+	for _, l := range t.Labels {
+		if s, ok := strings.CutPrefix(l, "skill:"); ok && s != "" && !strings.Contains(s, ":") {
+			want = append(want, s)
+		}
+	}
+	if len(want) == 0 {
+		return nil
+	}
+	repos := make([]string, len(t.Repos))
+	for i, r := range t.Repos {
+		repos[i] = r.RepoName
+	}
+	have := map[string]bool{}
+	for _, c := range d.Svc.ListSkills(repos) {
+		have[c.Name] = true
+	}
+	return slices.DeleteFunc(want, func(s string) bool { return have[s] })
+}
+
+// errHeld is start's error when it parked the task in needs_you with a system comment instead of launching.
+var errHeld = errors.New("held")
+
+// hold parks the task in needs_you with note as a system comment.
+func (d *Dispatcher) hold(t store.Task, note string) error {
+	if _, err := store.AddComment(d.Svc.DB, store.Comment{TaskID: t.ID, Author: store.AuthorSystem, Body: note}); err != nil {
+		return err
+	}
+	if _, err := store.UpdateTaskStatus(d.Svc.DB, t.ID, store.StatusNeedsYou, store.ActorSystem); err != nil {
+		return err
+	}
+	return errHeld
+}
+
 // start launches one run. On error the returned run is the launching row if one was created.
 func (d *Dispatcher) start(ctx context.Context, task store.Task, delta []store.Comment) (store.Run, error) {
 	task, err := workspace.Ensure(d.Svc.DB, d.Svc.Home, task)
 	if err != nil {
 		return store.Run{}, err
 	}
+	if err := harness.Restack(d.Svc.DB, task); err != nil {
+		return store.Run{}, d.hold(task, "Not started: the stack label needs this task's branch rebuilt on its blockers' branches, and that failed, so every worktree was left as it was. "+
+			strings.TrimSuffix(strings.SplitN(err.Error(), "\n", 2)[0], ".")+". Fix it, or remove the stack label, then move the task to todo.")
+	}
 	bgRunner := d.runnerForTask(task)
 	settings, err := bgRunner.WriteSettings(d.Svc.Home, d.Svc.Bin)
+	if err != nil {
+		return store.Run{}, err
+	}
+	check, err := brief.RunPrecheck(d.Svc.DB, d.Svc.Home, task) // before Render, which moves BRIEF.md's mtime
 	if err != nil {
 		return store.Run{}, err
 	}
@@ -582,7 +645,7 @@ func (d *Dispatcher) start(ctx context.Context, task store.Task, delta []store.C
 	if err != nil {
 		return store.Run{}, err
 	}
-	prev, err := d.resumable(task, sessionDirective(delta))
+	prev, err := d.resumable(task, sessionDirective(delta), delta)
 	if err != nil {
 		return store.Run{}, err
 	}
@@ -590,12 +653,15 @@ func (d *Dispatcher) start(ctx context.Context, task store.Task, delta []store.C
 		prev = nil // the task switched backends: one cannot resume the other's session
 	}
 	cwd := workspace.PrimaryPath(task)
-	run := store.Run{TaskID: task.ID, Kind: "auto", Mode: "fresh", Status: "launching", Runner: bgRunner.Name()}
+	run := store.Run{TaskID: task.ID, Kind: "auto", Mode: "fresh", Status: "launching", Runner: bgRunner.Name(), Model: d.resolvedModel(task)}
 	if prev != nil {
 		run.Mode, run.SessionID = "resume", prev.SessionID // the hook matches resumed sessions by id
 		run.Prompt = brief.WithInjected(d.Svc.DB, brief.ResumePrompt(task, briefPath, delta, store.GetSetting(d.Svc.DB, "prompt_resume")))
 	} else {
 		run.Prompt = brief.WithInjected(d.Svc.DB, brief.FreshPrompt(task, briefPath, delta, store.GetSetting(d.Svc.DB, "prompt_fresh")))
+	}
+	if check.Decision != "" {
+		run.Prompt += "\n\n" + check.Decision
 	}
 	if run, err = store.CreateRun(d.Svc.DB, run); err != nil {
 		return store.Run{}, err
@@ -648,11 +714,12 @@ func (d *Dispatcher) unconsume(run store.Run) {
 }
 
 func (d *Dispatcher) spec(task store.Task, cwd, settings, prompt string) runner.LaunchSpec {
-	s := runner.LaunchSpec{Cwd: cwd, AddDirs: workspace.OtherPaths(task), Prompt: prompt, TaskKey: task.Key, SettingsPath: settings, Bypass: true}
+	s := runner.LaunchSpec{Cwd: cwd, AddDirs: workspace.AddDirs(d.Svc.Home, task), Prompt: prompt, TaskKey: task.Key, SettingsPath: settings, Bypass: true}
 	if task.Agent != nil {
 		s.Agent = *task.Agent
 	}
 	s.Model = d.model(task)
+	s.Chrome = slices.Contains(task.Labels, "test:browser")
 	if mcp := filepath.Join(cwd, ".mcp.json"); fileExists(mcp) {
 		s.MCPConfig = mcp
 	}
@@ -682,21 +749,35 @@ func (d *Dispatcher) model(task store.Task) string {
 	if task.Model != nil {
 		return *task.Model
 	}
-	if task.Agent != nil {
-		var dirs []string
-		for _, r := range task.Repos {
-			if r.WorktreePath != nil {
-				dirs = append(dirs, *r.WorktreePath)
-			}
-			if repo, err := store.GetRepoByName(d.Svc.DB, r.RepoName); err == nil {
-				dirs = append(dirs, repo.Path)
-			}
-		}
-		if core.AgentModel(*task.Agent, dirs...) != "" {
-			return ""
-		}
+	if d.agentModel(task) != "" {
+		return ""
 	}
 	return store.GetSetting(d.Svc.DB, "default_model")
+}
+
+// resolvedModel is the model the run will use: model(), else the agent's own. Stored on runs.model.
+func (d *Dispatcher) resolvedModel(task store.Task) string {
+	if m := d.model(task); m != "" {
+		return m
+	}
+	return d.agentModel(task)
+}
+
+// agentModel is the model set by the task's agent definition, "" when none.
+func (d *Dispatcher) agentModel(task store.Task) string {
+	if task.Agent == nil {
+		return ""
+	}
+	var dirs []string
+	for _, r := range task.Repos {
+		if r.WorktreePath != nil {
+			dirs = append(dirs, *r.WorktreePath)
+		}
+		if repo, err := store.GetRepoByName(d.Svc.DB, r.RepoName); err == nil {
+			dirs = append(dirs, repo.Path)
+		}
+	}
+	return core.AgentModel(*task.Agent, dirs...)
 }
 
 func fileExists(p string) bool { _, err := os.Stat(p); return err == nil }
@@ -720,11 +801,16 @@ func sessionDirective(delta []store.Comment) string {
 	return mode
 }
 
+// allPRReview reports whether cs is non-empty and every comment is PR review feedback.
+func allPRReview(cs []store.Comment) bool {
+	return len(cs) > 0 && !slices.ContainsFunc(cs, func(c store.Comment) bool { return c.Source != core.SourcePRReview })
+}
+
 // resumable returns the latest auto run if it can be resumed: finished, with session and bg ids, and a small
 // context. directive "fresh" never resumes; "resume" ignores resume_threshold and the rules below.
 // With no directive, a task whose last run failed, and an epic root in build or verify (it is about to check
 // the AC), start fresh: a session judging its own failed attempt or its own plan tends to repeat it.
-func (d *Dispatcher) resumable(task store.Task, directive string) (*store.Run, error) {
+func (d *Dispatcher) resumable(task store.Task, directive string, delta []store.Comment) (*store.Run, error) {
 	if directive == "" {
 		stage := store.EpicStage(task)
 		if task.ConsecutiveFailures > 0 || store.IsEpic(task) && (stage == store.StageBuild || stage == store.StageVerify) {
@@ -734,6 +820,9 @@ func (d *Dispatcher) resumable(task store.Task, directive string) (*store.Run, e
 	if directive == "fresh" {
 		return nil, nil
 	}
+	if directive == "" && len(delta) > 0 && allPRReview(delta) {
+		directive = "pr-review" // fresh unless the latest auto run was a PR review too, checked below
+	}
 	runs, err := store.ListRuns(d.Svc.DB, task.ID)
 	if err != nil {
 		return nil, err
@@ -742,6 +831,16 @@ func (d *Dispatcher) resumable(task store.Task, directive string) (*store.Run, e
 		r := runs[i]
 		if r.Kind != "auto" {
 			continue
+		}
+		if directive == "pr-review" {
+			directive = ""
+			prev, err := store.ListConsumedComments(d.Svc.DB, r.ID)
+			if err != nil {
+				return nil, err
+			}
+			if !allPRReview(prev) {
+				return nil, nil
+			}
 		}
 		if r.Status == "finished" && r.SessionID != nil && r.BgID != nil && (directive == "resume" || r.CtxPeak < int64(d.intSetting("resume_threshold"))) {
 			return &r, nil

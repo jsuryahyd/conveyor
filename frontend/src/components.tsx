@@ -2,13 +2,13 @@ import {useContext, useEffect, useState} from 'react'
 import {ActionIcon, Badge, Box, Indicator, Menu, Notification, Paper, Popover, RingProgress, Select, Tooltip} from '@mantine/core'
 import {Button, ButtonSize, ClickableCard, Group, Modal, Stack, Text} from './ui'
 import {IconAppWindow, IconCheck, IconChevronLeft, IconChevronRight, IconDots, IconMessageSearch, IconPencil, IconSitemap, IconX} from '@tabler/icons-react'
-import {AddComment, ConnectorServiceRunning, CheckReviews, MergedPR, Move, PlacedActions, RunConnectorAction, ShowError, SendQueuedNow, StopConnectorService, TakeQueuedComment} from '../wailsjs/go/ui/App'
+import {AddComment, ConnectorServiceRunning, CheckReviews, ListPlaybooks, MergedPR, Move, PlacedActions, RunConnectorAction, ShowError, SendQueuedNow, StopConnectorService, TakeQueuedComment} from '../wailsjs/go/ui/App'
 import {store, ui} from '../wailsjs/go/models'
 import {Markdown, MarkdownEditor, TaskKey} from './markdown'
 import {ALL_STATUSES, STATUS_COLOR, STATUS_LABEL, ago, fmtK, fmtTime, prNumbers, useData, useDraft} from './util'
 
 /** A screen to show; board views may carry a label or repo filter to apply (deep link); epic views a task key for the open modal. */
-export type View = {name: string; key?: string; label?: string; repo?: string; task?: string}
+export type View = {name: string; key?: string; label?: string; repo?: string; task?: string; q?: string}
 export type Nav = (v: View) => void
 
 export const errMsg = (e: unknown) => ShowError(String(e))
@@ -209,15 +209,15 @@ export function CommentBox({k, placeholder = 'Comment…', onDone, restored}: {k
     </>
 }
 
-/** Pager over a comment's replaced versions: `i` is an index into `edits` (oldest first), null is the current body. */
-function Edits({edits, i, setI}: {edits: store.CommentEdit[]; i: number | null; setI: (i: number | null) => void}) {
+/** Pager over a comment's or description's replaced versions: `i` is an index into `edits` (oldest first), null is the current body. */
+export function Edits({edits, i, setI}: {edits: store.CommentEdit[]; i: number | null; setI: (i: number | null) => void}) {
     const at = i ?? edits.length
     return (
         <Group gap={2} wrap={false} style={{marginLeft: 'auto'}}>
             <ActionIcon variant="subtle" color="gray" size="xs" aria-label="Older version" disabled={at === 0} onClick={() => setI(at - 1)}><IconChevronLeft size={12}/></ActionIcon>
             {i === null
                 ? <Text size="xs" tone="muted">Current</Text>
-                : <Tooltip label="Back to current"><Badge size="xs" variant="light" color="gray" style={{cursor: 'pointer'}} component="button" type="button" onClick={() => setI(null)}>Edit {i + 1}/{edits.length}</Badge></Tooltip>}
+                : <Tooltip label={edits[i].by ? `Replaced by ${edits[i].by}; back to current` : 'Back to current'}><Badge size="xs" variant="light" color="gray" style={{cursor: 'pointer'}} component="button" type="button" onClick={() => setI(null)}>Edit {i + 1}/{edits.length}</Badge></Tooltip>}
             <ActionIcon variant="subtle" color="gray" size="xs" aria-label="Newer version" disabled={i === null} onClick={() => setI(i! + 1 >= edits.length ? null : i! + 1)}><IconChevronRight size={12}/></ActionIcon>
         </Group>
     )
@@ -283,7 +283,7 @@ export function Message({m, onEdit, onSendNow, queue}: {m: store.Comment; onEdit
     return (
         <Paper withBorder p="sm" radius="md" style={old ? {borderStyle: 'dashed'} : undefined} bg={m.author === 'human' ? 'var(--mantine-color-default-hover)' : undefined}>
             <Group gap="xs" style={{marginBottom: 4}}>
-                <Text size="xs" weight={600}>{m.author}{m.source ? ` (via ${m.source})` : ''}</Text>
+                <Text size="xs" weight={600}>{m.source?.startsWith('task:') ? `from ${m.source.slice(5)}` : <>{m.author}{m.source ? ` (via ${m.source})` : ''}</>}</Text>
                 <Time iso={m.created_at}/>
                 {onEdit && <QueuedBadge m={m} queue={queue} onSendNow={onSendNow && (() => setAsking(true))}/>}
                 {onEdit && <Tooltip label="Move back to the editor"><ActionIcon variant="subtle" color="gray" size="xs" aria-label="Edit queued message" onClick={onEdit}><IconPencil size={12}/></ActionIcon></Tooltip>}
@@ -300,4 +300,10 @@ export function Message({m, onEdit, onSendNow, queue}: {m: store.Comment; onEdit
             </Modal>
         </Paper>
     )
+}
+
+/** Playbook picker; names come from Go (internal/playbook), "default" is the architect, implement, review loop. */
+export function PlaybookSelect({value, onChange}: {value: string; onChange: (v: string) => void}) {
+    const {data} = useData(ListPlaybooks, [], {static: true})
+    return <Select label="Playbook" allowDeselect={false} data={data ?? []} value={value} onChange={v => onChange(v ?? 'default')}/>
 }

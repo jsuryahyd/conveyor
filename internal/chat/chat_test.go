@@ -239,3 +239,84 @@ func TestListShowsPRAndRunAndKeyFirst(t *testing.T) {
 		t.Fatalf("threadCmd: %q", got)
 	}
 }
+
+func TestMuteSkipsNotifyWithoutReplay(t *testing.T) {
+	db, err := store.Open(filepath.Join(t.TempDir(), "c.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	repo, _ := store.AddRepo(db, store.Repo{Name: "a", Path: "/x/a", DefaultBranch: "main"})
+	tk, _ := store.CreateTask(db, store.Task{Title: "t", Status: store.StatusRunning, Description: "why"}, []store.TaskRepo{{RepoID: repo.ID, IsPrimary: true, Branch: "t"}})
+	b := &bridge{&core.Service{DB: db}, t.Logf}
+	f := &fake{}
+	b.notify(f)
+	store.SetSetting(db, "chat_statuses", "needs_you")
+	if out := b.command("mute"); !strings.Contains(out, "muted") || !b.board().Muted {
+		t.Fatalf("mute: %q", out)
+	}
+	store.UpdateTaskStatus(db, tk.ID, store.StatusNeedsYou, store.ActorSystem)
+	b.notify(f)
+	b.command("unmute")
+	b.notify(f)
+	if len(f.got) != 0 {
+		t.Fatalf("sent while muted or replayed after: %+v", f.got)
+	}
+	if bd := b.board(); len(bd.Rows) != 1 || bd.Rows[0].Key != tk.Key || len(bd.Repos) != 1 || bd.Muted {
+		t.Fatalf("board %+v", bd)
+	}
+	d, err := b.detail(strings.ToLower(tk.Key))
+	if err != nil || d.Description != "why" || d.LastRun != "" {
+		t.Fatalf("detail %+v %v", d, err)
+	}
+	if _, err := b.detail("nope"); err == nil {
+		t.Fatal("bad key accepted")
+	}
+	if _, err := b.detail("ZZ-999"); err == nil {
+		t.Fatal("missing task accepted")
+	}
+}
+
+type alerter struct {
+	fake
+	alerts []string
+}
+
+func (a *alerter) Alert(s string) error { a.alerts = append(a.alerts, s); return nil }
+
+func TestAlertAutomationsDedupes(t *testing.T) {
+	db, err := store.Open(filepath.Join(t.TempDir(), "c.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	b := &bridge{&core.Service{DB: db}, t.Logf}
+	_, err = store.CreateAutomation(db, store.Automation{Name: "x", Schedule: "@daily", ActionKind: "comment", ActionArg: "{}", Enabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := &alerter{}
+	set := func(r string) {
+		au, _ := store.GetAutomation(db, "x")
+		au.LastResult = &r
+		store.UpdateAutomation(db, au)
+		b.alertAutomations(a)
+	}
+	set("error: boom")
+	set("error: boom") // same: quiet
+	if len(a.alerts) != 1 || !strings.Contains(a.alerts[0], "x failed: boom") {
+		t.Fatalf("first: %q", a.alerts)
+	}
+	set("error: bang") // changed
+	set("ok")          // cleared
+	set("error: bang") // fails again
+	if len(a.alerts) != 3 {
+		t.Fatalf("want 3 alerts, got %q", a.alerts)
+	}
+	store.SetSetting(db, mutedKey, "on")
+	set("error: other")
+	if len(a.alerts) != 3 {
+		t.Fatalf("sent while muted: %q", a.alerts)
+	}
+	b.alertAutomations(&fake{}) // transport without Alert: no panic
+}

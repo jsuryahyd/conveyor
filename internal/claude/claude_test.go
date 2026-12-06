@@ -73,6 +73,24 @@ func TestArgs(t *testing.T) {
 	}
 }
 
+func TestArgsChrome(t *testing.T) {
+	got := LaunchSpec{Prompt: "p", Name: "K", SettingsPath: "/s", Chrome: true}.Args()
+	want := []string{"--bg", "p", "--name", "K", "--settings", "/s", "--strict-mcp-config", "--chrome"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %v want %v", got, want)
+	}
+}
+
+func TestResumeChrome(t *testing.T) {
+	log := fakeClaude(t, map[string]string{"resume": "backgrounded · same\n"})
+	if _, err := Resume(context.Background(), t.TempDir(), "bg1", "s1", "/s.json", "d", nil, true); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := readLog(t, log)[1].args, []string{"--bg", "--resume", "s1", "--settings", "/s.json", "--chrome", "d"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %v want %v", got, want)
+	}
+}
+
 func TestLaunch(t *testing.T) {
 	log := fakeClaude(t, map[string]string{"bg": "backgrounded · abc123\n"})
 	cwd := t.TempDir()
@@ -104,7 +122,7 @@ func TestNotFound(t *testing.T) {
 
 func TestResume(t *testing.T) {
 	log := fakeClaude(t, map[string]string{"resume": "backgrounded · same\n"})
-	id, err := Resume(context.Background(), t.TempDir(), "bg1", "sess1", "/s.json", "delta", []string{"/w2", "/w3"})
+	id, err := Resume(context.Background(), t.TempDir(), "bg1", "sess1", "/s.json", "delta", []string{"/w2", "/w3"}, false)
 	if err != nil || id != "same" {
 		t.Fatalf("id=%q err=%v", id, err)
 	}
@@ -117,7 +135,7 @@ func TestResume(t *testing.T) {
 
 func TestResumeCopy(t *testing.T) {
 	fakeClaude(t, map[string]string{"resume": "started a copy as newid.\nbackgrounded · other\n"})
-	id, err := Resume(context.Background(), t.TempDir(), "bg1", "s", "/s.json", "p", nil)
+	id, err := Resume(context.Background(), t.TempDir(), "bg1", "s", "/s.json", "p", nil, false)
 	if err != nil || id != "newid" {
 		t.Fatalf("id=%q err=%v", id, err)
 	}

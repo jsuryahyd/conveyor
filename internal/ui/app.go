@@ -20,8 +20,10 @@ import (
 	"github.com/JayaSuryaOolio/conveyor/internal/core"
 	"github.com/JayaSuryaOolio/conveyor/internal/dispatch"
 	"github.com/JayaSuryaOolio/conveyor/internal/gh"
+	"github.com/JayaSuryaOolio/conveyor/internal/harness"
 	"github.com/JayaSuryaOolio/conveyor/internal/jira"
 	"github.com/JayaSuryaOolio/conveyor/internal/learning"
+	"github.com/JayaSuryaOolio/conveyor/internal/playbook"
 	"github.com/JayaSuryaOolio/conveyor/internal/runner"
 	"github.com/JayaSuryaOolio/conveyor/internal/slack"
 	"github.com/JayaSuryaOolio/conveyor/internal/store"
@@ -96,11 +98,11 @@ func (a *App) Startup(ctx context.Context) {
 		return
 	}
 	_, _, _ = runner.AutoConfigureDefaultRunner(db)
-	a.svc = &core.Service{DB: db, Home: home, Bin: conveyorBin()}
+	a.svc = &core.Service{DB: db, Home: home, Bin: conveyorBin(), TermLive: termLive}
 	jira.Attach(a.svc)
 	a.startTerms()
 	ctx, a.cancel = context.WithCancel(ctx)
-	go pollDataVersion(ctx, core.DBPath(home), pollEvery, func() { runtime.EventsEmit(ctx, "db:changed") })
+	go pollDataVersion(ctx, core.DBPath(home), pollEvery, func() { a.onDataChange(ctx) })
 	go a.startDispatcher(ctx)
 }
 
@@ -152,7 +154,7 @@ func (a *App) runDispatcher(ctx context.Context) {
 	} else {
 		log.Printf("dispatcher log: %v", err)
 	}
-	d := &dispatch.Dispatcher{Svc: &core.Service{DB: db, Home: a.svc.Home, Bin: a.svc.Bin}, Log: log.New(w, "dispatcher: ", log.LstdFlags)}
+	d := &dispatch.Dispatcher{Svc: &core.Service{DB: db, Home: a.svc.Home, Bin: a.svc.Bin, TermLive: termLive}, Log: log.New(w, "dispatcher: ", log.LstdFlags)}
 	d.Log.Printf("started (app)")
 	d.Run(ctx)
 }
@@ -290,6 +292,7 @@ type TaskDetail struct {
 	Runs      []store.Run     `json:"runs"`
 	Relations store.Relations `json:"relations"`
 	Creator   string          `json:"creator"` // who made the task, for the sidebar
+	Checks    []store.Event   `json:"checks"`  // completion_check events: why a run kept going after Stop
 }
 
 // creator labels who made t: from created_by, else (rows from before it existed) from its parent and source.
@@ -395,8 +398,18 @@ func (a *App) GetTask(key string) (TaskDetail, error) {
 	if err != nil {
 		return TaskDetail{}, err
 	}
+	evs, err := store.ListEvents(a.svc.DB, t.ID)
+	if err != nil {
+		return TaskDetail{}, err
+	}
+	checks := []store.Event{}
+	for _, e := range evs {
+		if e.Kind == "completion_check" {
+			checks = append(checks, e)
+		}
+	}
 	by := creator(t, rel.Parent, store.GetSetting(a.svc.DB, "user_name"))
-	return TaskDetail{Task: t, Comments: cs, Runs: rs, Relations: rel, Creator: by}, nil
+	return TaskDetail{Task: t, Comments: cs, Runs: rs, Relations: rel, Creator: by, Checks: checks}, nil
 }
 
 // Decisions lists a task's decisions.
@@ -430,6 +443,9 @@ func (a *App) RemoveLabel(key, name string) error { return a.svc.RemoveLabel(key
 func (a *App) SetLabel(key, prefix, value string) error {
 	return a.svc.SetLabel(key, strings.TrimSuffix(prefix, ":")+":"+value)
 }
+
+// ListPlaybooks returns the playbook names the picker offers, default first.
+func (a *App) ListPlaybooks() []string { return playbook.List() }
 
 // ListLabels returns every known label name.
 func (a *App) ListLabels() ([]string, error) { return store.ListLabels(a.svc.DB) }
@@ -585,7 +601,7 @@ func (a *App) QueueStatus() (QueueStatus, error) {
 		held := ""
 		if auto >= max {
 			held = fmt.Sprintf("waiting for a free slot (max_parallel %d)", max)
-		} else if blockers, err := store.OpenBlockers(a.svc.DB, t.ID); err != nil {
+		} else if blockers, err := harness.OpenBlockers(a.svc.DB, t); err != nil {
 			return QueueStatus{}, err
 		} else if len(blockers) > 0 {
 			held = "blocked by " + strings.Join(blockers, ", ")
@@ -642,6 +658,11 @@ func (a *App) ListRepos() ([]store.Repo, error) {
 func (a *App) AddRepo(path, name string) error {
 	_, err := a.svc.AddRepo(path, name)
 	return err
+}
+
+// SetRepoCheckCommand sets the repo's test/lint command for the tests-after-edit gate.
+func (a *App) SetRepoCheckCommand(name, cmd string) error {
+	return store.SetRepoCheckCommand(a.svc.DB, name, strings.TrimSpace(cmd))
 }
 
 // SetRepoSetupScript sets the script run in each new worktree of the repo.
@@ -770,6 +791,12 @@ func (a *App) AddAgent(name, description, prompt, scope, model string) error {
 	return a.svc.AddAgent(name, description, prompt, scope, model)
 }
 
+// ReadAgent returns the raw text of a user-level agent file.
+func (a *App) ReadAgent(path string) (string, error) { return a.svc.ReadAgent(path) }
+
+// SaveAgent overwrites a user-level agent file (and its gemini mirror).
+func (a *App) SaveAgent(path, content string) error { return a.svc.SaveAgent(path, content) }
+
 // SetAgentModel sets the agent's default model in its file ("" removes it).
 func (a *App) SetAgentModel(scope, name, model string) error {
 	return a.svc.SetAgentModel(scope, name, model)
@@ -788,7 +815,9 @@ func (a *App) SetTaskAgent(key, agent string) error { return a.svc.SetTaskAgent(
 func (a *App) SetTaskModel(key, model string) error { return a.svc.SetTaskModel(key, model) }
 
 // SetTaskDescription replaces the task's description (see core.Service.SetTaskDescription).
-func (a *App) SetTaskDescription(key, desc string) error { return a.svc.SetTaskDescription(key, desc) }
+func (a *App) SetTaskDescription(key, desc string) error {
+	return a.svc.SetTaskDescription(key, desc, "human")
+}
 
 // LearningRow is a learning with its repo name ("" = personal).
 type LearningRow struct {

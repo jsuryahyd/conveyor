@@ -3,6 +3,7 @@ package ui
 import (
 	"context"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -175,5 +176,107 @@ func TestQueueStatusHoldsWhenSlotsFull(t *testing.T) {
 		if i.Key == run && !i.Running || i.Key == wait && i.Held == "" {
 			t.Fatalf("item %+v", i)
 		}
+	}
+}
+
+// AC6: the ring counts from the newest unconsumed human/system comment, and a heartbeat older than 3 ticks is stale.
+func TestQueueStatusPendingAndStale(t *testing.T) {
+	a, _ := newApp(t)
+	key, _ := a.CreateTask(core.NewTaskInput{Title: "Queued", Repos: []string{"a"}, Start: true})
+	tk, _ := store.GetTaskByKey(a.svc.DB, key)
+	for i, c := range []struct{ author, at string }{
+		{store.AuthorHuman, "2026-01-01T00:00:00Z"},
+		{store.AuthorSystem, "2026-01-01T00:00:10Z"}, // newest pending: the debounce runs from here
+		{"agent", "2026-01-01T00:00:20Z"},            // agents never queue a launch
+	} {
+		c2, err := store.AddComment(a.svc.DB, store.Comment{TaskID: tk.ID, Author: c.author, Body: strconv.Itoa(i)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		a.svc.DB.Exec(`UPDATE comments SET created_at=? WHERE id=?`, c.at, c2.ID)
+	}
+	pending := func() string {
+		q, err := a.QueueStatus()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, i := range q.Items {
+			if i.Key == key {
+				return i.Pending
+			}
+		}
+		t.Fatalf("%s not queued: %+v", key, q)
+		return ""
+	}
+	if got := pending(); got != "2026-01-01T00:00:10Z" {
+		t.Fatalf("pending = %q, want the newest human/system comment", got)
+	}
+
+	for _, c := range []struct {
+		ago   time.Duration
+		stale bool
+	}{{2 * time.Second, false}, {16 * time.Second, true}} { // tick 5s: stale past 15s
+		store.RecordTick(a.svc.DB, time.Now().Add(-c.ago), 5)
+		q, _ := a.QueueStatus()
+		if q.Stale != c.stale || q.TickSecs != 5 || q.LastTickAt == "" {
+			t.Fatalf("heartbeat %v ago: %+v, want stale=%v", c.ago, q, c.stale)
+		}
+	}
+}
+
+func TestConsumeIntents(t *testing.T) {
+	a, _ := newApp(t)
+	now := time.Now()
+	add := func(verb string, age time.Duration) int64 {
+		id, err := store.AddIntent(a.svc.DB, verb, []byte(`{"name":"logs"}`), now.Add(-age))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	stale, fresh := add("go", 11*time.Second), add("palette", time.Second)
+	var got []int64
+	consumeIntents(a.svc.DB, now, func(i store.Intent) { got = append(got, i.ID) })
+	if len(got) != 1 || got[0] != fresh {
+		t.Fatalf("emitted %v, want only %d", got, fresh)
+	}
+	if ok, _ := store.IntentConsumed(a.svc.DB, fresh); !ok {
+		t.Fatal("fresh row not marked consumed")
+	}
+	if _, err := store.IntentConsumed(a.svc.DB, stale); err == nil {
+		t.Fatal("stale row should be deleted")
+	}
+	got = nil
+	consumeIntents(a.svc.DB, now, func(i store.Intent) { got = append(got, i.ID) })
+	if len(got) != 0 {
+		t.Fatalf("re-emitted %v", got)
+	}
+}
+
+func TestSetViewWritesState(t *testing.T) {
+	a, _ := newApp(t)
+	a.svc.Home = t.TempDir()
+	if err := a.SetView(core.UIView{Name: "epic", Key: "CV-1", Task: "CV-1B"}); err != nil {
+		t.Fatal(err)
+	}
+	s, err := core.ReadUIState(a.svc.Home)
+	if k, _ := s.CurrentTask(); err != nil || k != "CV-1B" {
+		t.Fatalf("state %+v err %v", s, err)
+	}
+}
+
+// CV-184I1: the Stop hook's completion check keeps a run going; the task page shows why.
+func TestGetTaskCarriesCompletionChecks(t *testing.T) {
+	a, _ := newApp(t)
+	key, _ := a.CreateTask(core.NewTaskInput{Title: "One", Repos: []string{"a"}})
+	if d, _ := a.GetTask(key); d.Checks == nil || len(d.Checks) != 0 {
+		t.Fatalf("no checks must be [], got %#v", d.Checks)
+	}
+	tk, _ := store.GetTaskByKey(a.svc.DB, key)
+	store.RecordEvent(a.svc.DB, tk.ID, "run_started", "run 1")
+	store.RecordEvent(a.svc.DB, tk.ID, "completion_check", "epic skill not loaded")
+	d, err := a.GetTask(key)
+	if err != nil || len(d.Checks) != 1 || d.Checks[0].Detail != "epic skill not loaded" {
+		t.Fatalf("checks: %+v %v", d.Checks, err)
 	}
 }

@@ -2,20 +2,24 @@
 package brief
 
 import (
+	"cmp"
 	"database/sql"
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/JayaSuryaOolio/conveyor/internal/connectors"
+	"github.com/JayaSuryaOolio/conveyor/internal/harness"
+	"github.com/JayaSuryaOolio/conveyor/internal/playbook"
 	"github.com/JayaSuryaOolio/conveyor/internal/store"
 	"github.com/JayaSuryaOolio/conveyor/internal/workspace"
 )
 
 // The brief is a template: fixed sections in a fixed order, each variable one size-capped, because it is
 // read on every run and the effective context is about 60k tokens (docs/research/brief-template.md).
-// Order: header (key, labels, epic, kind, skills), Repos, Decisions, Description, [Continues],
+// Order: header (key, Jira, labels, epic, kind, skills), Repos, Decisions, Description, [Continues],
 // Acceptance criteria, [Other repos' context], Latest run, Recent runs, Human comments, Relations,
 // split help, Status block, Rules, Older history. Whatever a cap drops stays reachable through a named command.
 const (
@@ -34,7 +38,8 @@ const (
 
 const statusBlock = `## Status block
 
-End every final reply with this block. Omit it to ask the human a question instead.
+End every final reply with this block, except a first-run Approach. Omit it to ask the human a question instead.
+Your final reply, with or without the block, is posted to the thread as your comment. ` + "`conveyor task comment`" + ` adds to this task's thread outside a reply, such as when an automation or background task woke you.
 Blocked on something only the human can do (install a tool, log in, make a decision)? Omit the block and ask: status: failed triggers an automatic retry.
 
 ` + "```" + `
@@ -48,6 +53,7 @@ criteria:
 - [ ] AC2 - why not
 learning: only a repo-wide trap (not specific to one task or feature) that cost you >10 min and is not in CLAUDE.md/SKILL.md/LEARNINGS.md. Name the file or command. Feature-level facts go in that feature's SKILL.md or a code comment, not here. Omit the line otherwise. (repeatable line)
 decision: what you chose — why; record one whenever you pick between options or the human states one (repeatable line; omit when none)
+finding: a fact nobody planned for that came to light from a review, CI, a test run or the human, and what it changed (source: review|CI|test|human) (repeatable line; omit when none)
 dispute: D<n> | one-line reason, when you think decision D<n> is a mistake; undispute: D<n> once resolved (repeatable lines)
 spawn: [todo] child task title | description with everything its agent needs (repeatable line; omit it entirely when there is nothing to spawn, never write a placeholder like "none"; [todo] is optional: the child starts once unblocked, else it waits in backlog)
 </conveyor>
@@ -65,6 +71,7 @@ conveyor task link <KEY> relates <OTHER>
 conveyor task parent <KEY> <PARENT>|--none   # re-parent; keys do not change
 conveyor task unlink <KEY> blocks <OTHER>
 conveyor task repo <KEY> add <REPO>          # attach another registered repo to a task (worktree appears on its next run)
+conveyor task message <KEY> "..." [--reply]  # tell another task's agent; it reads it on its next run (--reply: its answer comes back here)
 ` + "```" + `
 
 If this task depends on another task's unmerged PR, record it with ` + "`conveyor task link <THAT-KEY> blocks <KEY>`" + ` instead of a learning.
@@ -74,6 +81,7 @@ New tasks start in backlog; pass ` + "`--todo`" + ` to let the dispatcher launch
 
 const defaultRules = `- Work only inside the worktrees listed above. Every one of them is yours, not just the one the session starts in: change whichever the task needs, using absolute paths or ` + "`git -C <path>`" + `; never cd out of your worktree (use a subshell, (cd <dir> && cmd)). For more than a small change in a repo other than the one the session starts in, hand it to a sub-task with ` + "`--repo <that repo>`" + ` instead: its session starts in that repo and loads its CLAUDE.md, skills, commands and agents, which this session does not fully see.
 - Open at most one PR per repo.
+- Only runs Conveyor launched or opened are recorded; your own ` + "`claude -p`" + ` probes are not. To see whether another session (the human in a terminal) is active in a worktree, run ` + "`claude agents --json --all`" + ` and match its ` + "`cwd`" + `.
 - Never push to the default branch.
 - The repo's CLAUDE.md, skills, commands and agents are the authority on how to work in it (build, test, commit, PR, changesets). Use them over your own defaults and over generic user-level skills; where they disagree with this brief, follow the repo, except for the worktree, PR and status block rules here.
 `
@@ -108,7 +116,7 @@ func rulesForTask(db *sql.DB, task store.Task, extra bool) string {
 - Open at most one PR per repo.
 - Never push to the default branch.
 - The repo's %s, skills, commands and agents are the authority on how to work in it (build, test, commit, PR, changesets). Use them over your own defaults and over generic user-level skills; where they disagree with this brief, follow the repo, except for the worktree, PR and status block rules here.
-`, doc, doc)
+`, doc, doc) + loopRule
 	if p := store.GetSetting(db, "pr_comment_prefix"); p != "" {
 		r += fmt.Sprintf("- Start every comment or reply you post on a PR or issue with `%s`.\n", p)
 	}
@@ -118,13 +126,24 @@ func rulesForTask(db *sql.DB, task store.Task, extra bool) string {
 	return r
 }
 
-// approachRule is added to a task's first-run brief unless it is small or states its approach.
-const approachRule = "- First run: before changing any code, post an Approach and end needs_you (omit the status block). Keep it short: files and layer, existing functions and types you will reuse (with paths), new names, open decisions. Change nothing until the human acks; then record the approach as `decision:` lines and build it.\n"
+// loopRule asks a run to loop with subagents before it reports done (docs/loop-engineering.md).
+// The run decides whether its stage calls for it; nothing enforces it yet.
+const loopRule = "- Loop before `status: done`: when this run wrote code, have a subagent that has not seen your reasoning review the diff against this brief and the repo's conventions (the repo's reviewer or architect agent if it has one, else a general one), and have one exercise the change when it has behaviour to run. Fix what is valid; at most two rounds. No loop when the run only addresses PR review comments or makes a small fix to a nearly done task. Put what the loop found in your summary.\n"
 
-// needsApproach: not labelled small, and the description has no line starting "Approach".
-func needsApproach(task store.Task) bool {
+// approachRule is added to a task's first-run brief unless its approach was discussed or is stated.
+const approachRule = "- First run: before changing any code, reply with an Approach and no status block; the task then waits in needs_you. Lead with a diagram, the human reads pictures faster than text: write ONE self-contained HTML file to `approach.html` next to BRIEF.md (inline JS and CSS, no external loads: no CDN, fonts, images or fetch; it runs in a sandboxed iframe with the network blocked) and start the Approach with `![approach](<its absolute path>)`. Build it from cards joined by arrows, with short text boxes; arrow grammar: a database write is a thick solid arrow with a filled head labelled `WRITE`, a database read a thin dotted arrow with an open head labelled `READ`, any other call or send a plain solid arrow, a failure a red dashed arrow; label every arrow with the verb or action it carries (`INSERT outbox row`, `publish event`), and draw no arrow legend, the labels say it; a click on a card highlights its predecessors and successors and dims the rest. Layout: draw ONE inline SVG overlay for every arrow, computed from the cards' bounding boxes and redrawn on resize, so an arrow never wraps or detaches when a card wraps (no text arrows like `→` between flex items); if you keep a legend, it is only the new-vs-reused colour key, in the top-right corner beside the title; colours come from CSS variables with a `@media (prefers-color-scheme: dark)` override so the diagram follows the device theme (the iframe cannot see the app's theme); lane and card headings say the point at a glance (a verb phrase such as `What we change` or `Why it fails`, not a bare `Fix`), so the reader need not read the text below the frame. If you cannot, write a self-contained SVG (inline styles, no scripts or external refs) to `approach.svg` instead and embed that. Draw the change, not a generic box chart: the layers or modules it touches as lanes, the request or data flow through them as numbered arrows, new parts in one colour and reused ones (with paths) in another, and the open decisions as callouts on the spot they affect. Text after it only for what the picture cannot say: new names, open decisions, risks, in a few short lines. Change nothing until the human acks; then record the approach as `decision:` lines and build it.\n"
+
+// firstRun: the brief is for, or is re-rendered during, the task's first run. The dispatcher renders
+// before it creates the run row, but the task page (core.Actions) renders again while that run is live,
+// and dropping the Approach rule then means the agent may read a brief without it (CV-262).
+func firstRun(runs []store.Run) bool {
+	return len(runs) == 0 || len(runs) == 1 && runs[0].EndedAt == nil
+}
+
+// NeedsApproach: not labelled approach_discussed, and the description has no line starting "Approach".
+func NeedsApproach(task store.Task) bool {
 	for _, l := range task.Labels {
-		if l == "small" {
+		if l == "approach_discussed" {
 			return false
 		}
 	}
@@ -214,7 +233,11 @@ func Build(db *sql.DB, task store.Task) (string, error) {
 		return "", err
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "# %s\n\nKey: %s\n", task.Title, task.Key)
+	// Name the key as Conveyor's: a bare "Key: CV-220" reads like a tracker ticket and ends up in PRs as "Fixes CV-220".
+	fmt.Fprintf(&b, "# %s\n\nConveyor key (local): %s\n", task.Title, task.Key)
+	if j := cmp.Or(deref(task.ExternalURL), deref(task.ExternalKey), store.LabelValue(task, "jira:")); j != "" {
+		fmt.Fprintf(&b, "Jira: %s\n", j)
+	}
 	if err := labelLines(&b, db, task); err != nil {
 		return "", err
 	}
@@ -226,8 +249,10 @@ func Build(db *sql.DB, task store.Task) (string, error) {
 		}
 		fmt.Fprintf(&b, "- %s: %s (branch `%s`, PR: %s)\n", r.RepoName, deref(r.WorktreePath), r.Branch, pr)
 	}
-	if err := decisions(&b, db, task); err != nil {
-		return "", err
+	for _, k := range []struct{ kind, head string }{{store.KindDecision, "Decisions"}, {store.KindFinding, "Findings"}} {
+		if err := decisions(&b, db, task, k.kind, k.head); err != nil {
+			return "", err
+		}
 	}
 	desc := strings.TrimSpace(task.Description)
 	if desc == "" {
@@ -280,7 +305,7 @@ func Build(db *sql.DB, task store.Task) (string, error) {
 		b.WriteString("\n" + x + "\n")
 	}
 	rl := rulesForTask(db, task, true)
-	if len(runs) == 0 && needsApproach(task) {
+	if firstRun(runs) && NeedsApproach(task) {
 		rl += approachRule
 	}
 	fmt.Fprintf(&b, "\n%s\n## Rules\n\n%s\n## Older history\n\nFull thread: `conveyor task show %s --thread --json`\n", statusBlock, rl, task.Key)
@@ -294,11 +319,20 @@ func clip(s string, n int) string {
 	return s
 }
 
-// decisions writes the Decisions section: durable choices, disputed ones followed by a pitfall line.
-func decisions(b *strings.Builder, db *sql.DB, task store.Task) error {
-	ds, err := store.ListDecisions(db, task.ID)
-	if err != nil || len(ds) == 0 {
+// decisions writes the Decisions or Findings section (kind): durable entries, disputed ones followed by a pitfall line.
+func decisions(b *strings.Builder, db *sql.DB, task store.Task, kind, head string) error {
+	all, err := store.ListDecisions(db, task.ID)
+	if err != nil {
 		return err
+	}
+	var ds []store.Decision
+	for _, d := range all {
+		if d.Kind == kind {
+			ds = append(ds, d)
+		}
+	}
+	if len(ds) == 0 {
+		return nil
 	}
 	var blocks []string
 	for _, d := range ds {
@@ -313,9 +347,9 @@ func decisions(b *strings.Builder, db *sql.DB, task store.Task) error {
 		from--
 		size += len(blocks[from])
 	}
-	b.WriteString("\n## Decisions\n\n")
+	fmt.Fprintf(b, "\n## %s\n\n", head)
 	if from > 0 {
-		fmt.Fprintf(b, "(%d older decisions omitted: `conveyor task decision %s list`)\n", from, task.Key)
+		fmt.Fprintf(b, "(%d older %s omitted: `conveyor task decision %s list`)\n", from, strings.ToLower(head), task.Key)
 	}
 	b.WriteString(strings.Join(blocks[from:], ""))
 	return nil
@@ -347,11 +381,19 @@ func labelLines(b *strings.Builder, db *sql.DB, task store.Task) error {
 		} else if f != nil {
 			flow = fmt.Sprint(f.Attempt)
 		}
-		fmt.Fprintf(b, "Epic %s (root %s), stage %s, flow %s. Load the epic skill and run `conveyor epic status %s` first.\n",
-			name, root.Key, store.EpicStage(root), flow, root.Key)
+		fmt.Fprintf(b, "Epic %s (root %s), stage %s, flow %s. ", name, root.Key, store.EpicStage(root), flow)
+		if task.ID == root.ID {
+			fmt.Fprintf(b, "Load the epic skill and run `conveyor epic status %s` first.\n", root.Key)
+		} else {
+			// A child run answers its own task: epic status/check cost calls and bury the answer.
+			b.WriteString("Do your step by the Kind rule (the epic skill is optional for a child), and skip `conveyor epic status` and `epic check` unless the task asks. Lead your summary with the answer to the latest human comment; leave checks of other tasks to the root.\n")
+		}
 	}
 	if k := store.LabelValue(task, store.PrefixKind); kindRules[k] != "" {
 		fmt.Fprintf(b, "Kind %s: %s\n", k, kindRules[k])
+	}
+	if p := playbook.Of(task.Labels); p != playbook.Default {
+		fmt.Fprintf(b, "Playbook %s: load the epic skill and follow its planners/%s.md.\n", p, p)
 	}
 	var skills []string
 	for _, l := range task.Labels {
@@ -362,8 +404,46 @@ func labelLines(b *strings.Builder, db *sql.DB, task store.Task) error {
 	if len(skills) > 0 {
 		fmt.Fprintf(b, "Load these skills before starting: %s.\n", strings.Join(skills, ", "))
 	}
+	if slices.Contains(task.Labels, "test:browser") {
+		b.WriteString(browserRule)
+	}
+	if slices.Contains(task.Labels, "reply:asd-ste100") {
+		b.WriteString(steRule)
+	}
+	if harness.Stacked(task) {
+		bases, err := harness.StackBases(db, task)
+		if err != nil {
+			return err
+		}
+		var on []string
+		for _, r := range task.Repos {
+			if bs := bases[r.RepoID]; len(bs) > 0 {
+				on = append(on, fmt.Sprintf("%s: `%s`", r.RepoName, strings.Join(bs, "` + `")))
+			}
+		}
+		where := "the default branch (no open blockers)"
+		if len(on) > 0 {
+			where = "your open blockers' branches (" + strings.Join(on, "; ") + ")"
+		}
+		fmt.Fprintf(b, "Stacked: before each run Conveyor rebuilt your branch on %s, and it does so again before every run; a run never starts unless that worked. "+
+			"Push with `--force-with-lease`. Rebase, never merge, other branches into yours: the rebuild keeps only your non-merge commits. "+
+			"Open your PR with `--base` set to the first branch listed for its repo (the default branch once that blocker is merged); with more than one listed, its diff also shows the others' commits until they merge. Never merge it before its blockers.\n", where)
+	}
 	return nil
 }
+
+// browserRule is the test:browser instruction. The dispatcher launches those runs with --chrome (claude-in-chrome tools).
+const browserRule = "Browser test: test your change in a browser each iteration. If the repo has UI e2e tests, run and extend those. " +
+	"Otherwise explore once with the claude-in-chrome tools (read the console and network too, not only screenshots), " +
+	"then save a Playwright script in your workspace and rerun it later instead of re-exploring. " +
+	"Use the human's credentials only if given; never use the support user login (Microsoft AD), and open an incognito or guest window rather than the human's logged-in profile. " +
+	"Save a flow worth repeating to ~/work/scripts.\n"
+
+// steRule is the reply:asd-ste100 instruction: write for the human in ASD-STE100 Simplified Technical English.
+const steRule = "ASD-STE100: write the Approach, specs, PR title and description, and PR comments in ASD-STE100 Simplified Technical English " +
+	"(approved words in their one approved meaning, sentences of at most 20 words in procedures and 25 in descriptions, one instruction per sentence, " +
+	"active voice, no -ing forms or phrasal verbs). Code, identifiers and quoted output stay as they are. " +
+	"The review step of every playbook also checks that text against ASD-STE100 and rewrites what fails.\n"
 
 // criteria is the latest run's acceptance criteria, or def.
 func criteria(runs []store.Run, def string) string {
@@ -383,9 +463,21 @@ func history(b *strings.Builder, h string, runs []store.Run, comments []store.Co
 	}
 	var sums []string
 	for _, r := range runs {
-		if s := oneLine(deref(r.Summary)); s != "" {
-			sums = append(sums, clip(fmt.Sprintf("- run %d: %s", r.ID, s), maxRunLine))
+		s, e := oneLine(deref(r.Summary)), oneLine(deref(r.Error))
+		if s == "" && e == "" {
+			continue
 		}
+		line := fmt.Sprintf("- run %d", r.ID)
+		if bs := oneLine(deref(r.BlockStatus)); bs != "" {
+			line += " [" + bs + "]"
+		}
+		if s != "" {
+			line += ": " + clip(s, maxRunLine/2) // leave room so the error survives the final clip
+		}
+		if e != "" {
+			line += " | error: " + e
+		}
+		sums = append(sums, clip(line, maxRunLine))
 	}
 	if len(sums) > 3 {
 		sums = sums[len(sums)-3:]

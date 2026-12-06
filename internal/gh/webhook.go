@@ -203,7 +203,8 @@ func RunWebhook(ctx context.Context, db *sql.DB, events []string) error {
 				continue
 			}
 			running[repo] = true
-			log.Printf("review webhook: forwarding %s", repo)
+			dropStaleForwards(ctx, repo) // a leftover hook makes the forward 422
+				log.Printf("review webhook: forwarding %s", repo)
 			cmd := exec.CommandContext(ctx, bin, "webhook", "forward", "--repo", repo, "--events="+strings.Join(events, ","), "--url", url)
 			go func() {
 				start := time.Now()

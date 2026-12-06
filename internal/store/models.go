@@ -16,7 +16,8 @@ type Repo struct {
 	Path          string `json:"path"`
 	DefaultBranch string `json:"default_branch"`
 	CreatedAt     string `json:"created_at"`
-	SetupScript   string `json:"setup_script"` // run in each new worktree of this repo
+	SetupScript   string `json:"setup_script"`  // run in each new worktree of this repo
+	CheckCommand  string `json:"check_command"` // the repo's test/lint command; the tests-after-edit gate counts only runs containing it
 }
 
 // Task is a kanban task. Repos is filled by GetTask, GetTaskByKey and ListTasks.
@@ -39,9 +40,11 @@ type Task struct {
 	CreatedAt           string  `json:"created_at"`
 	UpdatedAt           string  `json:"updated_at"`
 	// CreatedBy is "human", "agent:<KEY>", "automation:<name>", "jira", "learning" or "followup:<KEY>"; nil on rows from before the column.
-	CreatedBy *string    `json:"created_by"`
-	Repos     []TaskRepo `json:"repos,omitempty"`
-	Labels    []string   `json:"labels"`
+	CreatedBy *string `json:"created_by"`
+	// DescriptionEdits are the replaced descriptions, oldest first (SetTaskDescription).
+	DescriptionEdits []CommentEdit `json:"description_edits"`
+	Repos            []TaskRepo    `json:"repos,omitempty"`
+	Labels           []string      `json:"labels"`
 }
 
 // TaskRepo links a task to a repo. On input to CreateTask, Branch is the
@@ -84,10 +87,12 @@ type Run struct {
 	Rereads      int64   `json:"rereads"`
 	DupBash      int64   `json:"dup_bash"`
 	BigResults   int64   `json:"big_results"`
+	ToolFailures string  `json:"tool_failures"` // JSON {"hook PreToolUse:Bash RTK": n, "tool Bash": n}; "" before it was stored
 	Error        *string `json:"error"`
 	StartedAt    string  `json:"started_at"`
 	EndedAt      *string `json:"ended_at"`
 	Runner       string  `json:"runner"` // backend the run was started with; "" on runs from before it was stored
+	Model        string  `json:"model"`  // model the run launched with (resolved); "" when unknown or from before it was stored
 }
 
 // Comment is a thread entry.
@@ -101,13 +106,15 @@ type Comment struct {
 	ConsumedByRunID *int64        `json:"consumed_by_run_id"`
 	CreatedAt       string        `json:"created_at"`
 	SendNow         bool          `json:"send_now"` // human chose "Send now": the dispatcher skips the comment debounce
-	Edits           []CommentEdit `json:"edits"` // earlier versions, oldest first; a run's agent comment is updated, not re-posted
+	Edits           []CommentEdit `json:"edits"`    // earlier versions, oldest first; a run's agent comment is updated, not re-posted
 }
 
-// CommentEdit is a replaced version of a comment: its body and when it was replaced.
+// CommentEdit is a replaced version of a comment or task description: its body, when it was replaced
+// and, for a description, by whom ("human", "agent:<KEY>" or "agent").
 type CommentEdit struct {
 	Body string `json:"body"`
 	At   string `json:"at"`
+	By   string `json:"by,omitempty"`
 }
 
 // Event is an audit-log row.

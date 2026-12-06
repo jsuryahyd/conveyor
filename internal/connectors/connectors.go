@@ -71,11 +71,30 @@ func ConnectorPresets() []store.Connector {
 }
 
 // runShell runs cmd via `sh -c`, folding its output into the error.
-func runShell(what, cmd string) error {
-	if out, err := exec.Command("sh", "-c", cmd).CombinedOutput(); err != nil {
+// env, when set, is the child's environment (nil inherits ours).
+func runShell(what, cmd string, env []string) error {
+	c := exec.Command("sh", "-c", cmd)
+	c.Env = env
+	if out, err := c.CombinedOutput(); err != nil {
 		return fmt.Errorf("%s: %w: %s", what, err, strings.TrimSpace(string(out)))
 	}
 	return nil
+}
+
+// actionsEnv is the child's environment for running app/id: ours plus CONVEYOR_ACTIONS, the
+// comma-separated chain of actions being run. It errors if app/id is already in the chain, which
+// stops an action that (directly or through others) runs `conveyor connector run` on itself.
+func actionsEnv(app, id string) ([]string, error) {
+	self, prev := app+"/"+id, os.Getenv("CONVEYOR_ACTIONS")
+	for _, a := range strings.Split(prev, ",") {
+		if a == self {
+			return nil, fmt.Errorf("action %s is already running (chain: %s); refusing to re-enter it", self, prev)
+		}
+	}
+	if prev != "" {
+		self = prev + "," + self
+	}
+	return append(os.Environ(), "CONVEYOR_ACTIONS="+self), nil
 }
 
 // WorktreePath returns the task repo's worktree ("" repo means the primary).

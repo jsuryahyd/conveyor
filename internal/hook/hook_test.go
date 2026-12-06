@@ -31,7 +31,7 @@ func setup(t *testing.T, st store.Status) env {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tk, err := store.CreateTask(db, store.Task{Title: "t", Status: st}, []store.TaskRepo{{RepoID: r.ID, IsPrimary: true, Branch: "t"}})
+	tk, err := store.CreateTask(db, store.Task{Title: "t", Description: "Approach: settled", Status: st}, []store.TaskRepo{{RepoID: r.ID, IsPrimary: true, Branch: "t"}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -192,6 +192,46 @@ func TestStopSpawnFailureStillTransitions(t *testing.T) {
 	t.Fatal("want spawn_failed event")
 }
 
+// A first-run Approach that still ends with a done block waits for the human; later runs, tasks that
+// skip the step and epics go on to review as before.
+func TestStopApproachRunDoneHeldInNeedsYou(t *testing.T) {
+	for _, c := range []struct {
+		name, desc string
+		labels     []string
+		earlier    bool
+		want       store.Status
+	}{
+		{"first run", "do it", nil, false, store.StatusNeedsYou},
+		{"second run", "do it", nil, true, store.StatusReview},
+		{"approach_discussed", "do it", []string{"approach_discussed"}, false, store.StatusReview},
+		{"approach in description", "Approach: x", nil, false, store.StatusReview},
+		{"gate-off epic", "do it", []string{store.LabelEpic, store.LabelGateOff}, false, store.StatusReview}, // exempt: charting starts flow 1
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			e := setup(t, store.StatusRunning)
+			e.task.Description = c.desc
+			if err := store.UpdateTask(e.db, e.task); err != nil {
+				t.Fatal(err)
+			}
+			for _, l := range c.labels {
+				if err := store.AddLabel(e.db, e.task.ID, l); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if c.earlier {
+				e.run(t, "auto", "finished", "S0", "")
+			}
+			e.run(t, "auto", "running", "S1", "")
+			if err := e.fire(t, "Stop", map[string]any{"session_id": "S1", "last_assistant_message": "Approach\n<conveyor>\nstatus: done\nsummary: s\n</conveyor>"}); err != nil {
+				t.Fatal(err)
+			}
+			if got := e.status(t).Status; got != c.want {
+				t.Fatalf("got %s, want %s", got, c.want)
+			}
+		})
+	}
+}
+
 func TestStopNoBlockNeedsYou(t *testing.T) {
 	e := setup(t, store.StatusRunning)
 	e.run(t, "auto", "running", "S1", "")
@@ -231,7 +271,41 @@ func TestStopWithPendingCommentsToTodo(t *testing.T) {
 	}
 }
 
+func TestStopAfterDescriptionEditMidRun(t *testing.T) {
+	for _, by := range []string{"human", "agent:OTHER", "own"} {
+		e := setup(t, store.StatusRunning)
+		e.run(t, "auto", "running", "S1", "")
+		if by == "own" {
+			by = "agent:" + e.task.Key
+		}
+		if err := store.SetTaskDescription(e.db, e.task, "changed", by); err != nil {
+			t.Fatal(err)
+		}
+		e.fire(t, "Stop", map[string]any{"session_id": "S1", "last_assistant_message": doneMsg})
+		if got, own := e.status(t).Status, by == "agent:"+e.task.Key; (got == store.StatusTodo) == own {
+			t.Fatalf("%s: status %s", by, got)
+		}
+	}
+}
+
+// A session Conveyor did not open in a terminal (an agent's `claude -p`) leaves no run and no status change.
+func TestForeignSessionIgnored(t *testing.T) {
+	e := setup(t, store.StatusRunning)
+	for _, ev := range []string{"UserPromptSubmit", "Stop"} {
+		if err := e.fire(t, ev, map[string]any{"session_id": "X1", "last_assistant_message": doneMsg}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := store.RunBySession(e.db, "X1"); err == nil {
+		t.Fatal("run created for a foreign session")
+	}
+	if e.status(t).Status != store.StatusRunning {
+		t.Fatal("status must not change")
+	}
+}
+
 func TestInteractiveStopLeavesTask(t *testing.T) {
+	t.Setenv("CONVEYOR_TERMINAL", "1")
 	e := setup(t, store.StatusReview)
 	// no run yet: an interactive run is created on the fly
 	if err := e.fire(t, "Stop", map[string]any{"session_id": "I1", "last_assistant_message": doneMsg}); err != nil {
@@ -430,5 +504,61 @@ func TestPreToolUseDeniesMergeForEpicMembers(t *testing.T) {
 		if got := PreToolUse(in(cmd), none, member); got != nil {
 			t.Errorf("%q denied: %s", cmd, got)
 		}
+	}
+}
+
+// agy's Stop hook sends no session id and no last_assistant_message (CV-251A run 1941); the reply is in the agy log.
+func TestStopAgyReadsLogWhenMessageEmpty(t *testing.T) {
+	e := setup(t, store.StatusRunning)
+	bg := "12345"
+	r, err := store.CreateRun(e.db, store.Run{TaskID: e.task.ID, Kind: "auto", Mode: "fresh", Status: "launching", BgID: &bg, Runner: "agy"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(e.home, "agy-logs"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	log := "Done.\n\n<conveyor>\nstatus: done\nsummary: agy ok\nstate: pass\nnext: none\n</conveyor>\n"
+	if err := os.WriteFile(filepath.Join(e.home, "agy-logs", e.task.Key+".log"), []byte(log), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.fire(t, "Stop", map[string]any{}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := store.GetRun(e.db, r.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != "finished" || deref(got.BlockStatus) != "done" || deref(got.Summary) != "agy ok" {
+		t.Errorf("run = %s/%q/%q, want finished/done/agy ok", got.Status, deref(got.BlockStatus), deref(got.Summary))
+	}
+}
+
+func TestStopWithoutBlockRecordsEvent(t *testing.T) {
+	e := setup(t, store.StatusRunning)
+	e.run(t, "auto", "running", "S1", "do it")
+	if err := e.fire(t, "Stop", map[string]any{"session_id": "S1", "last_assistant_message": "no block here"}); err != nil {
+		t.Fatal(err)
+	}
+	evs, _ := store.ListEvents(e.db, e.task.ID)
+	for _, ev := range evs {
+		if ev.Kind == "error" && strings.Contains(ev.Detail, "without a <conveyor> status block") {
+			return
+		}
+	}
+	t.Fatalf("no missing-block event: %+v", evs)
+}
+
+func TestSecondStopAfterRunEndedPostsNewComment(t *testing.T) {
+	e := setup(t, store.StatusRunning)
+	e.run(t, "auto", "running", "S1", "do it")
+	for _, m := range []string{"the answer", "build finished"} {
+		if err := e.fire(t, "Stop", map[string]any{"session_id": "S1", "last_assistant_message": m}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cs, _ := store.ListComments(e.db, e.task.ID)
+	if len(cs) != 2 || cs[0].Body != "the answer" || cs[1].Body != "build finished" {
+		t.Fatalf("%+v", cs)
 	}
 }

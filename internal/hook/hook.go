@@ -5,11 +5,15 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"os"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/JayaSuryaOolio/conveyor/internal/agy"
+	"github.com/JayaSuryaOolio/conveyor/internal/brief"
 	"github.com/JayaSuryaOolio/conveyor/internal/core"
 	"github.com/JayaSuryaOolio/conveyor/internal/gh"
 	"github.com/JayaSuryaOolio/conveyor/internal/statusblock"
@@ -108,11 +112,20 @@ func Handle(db *sql.DB, home, event string, raw []byte) (string, error) {
 		return "", nil
 	}
 	run, err := resolveRun(db, task, p.SessionID)
+	if errors.Is(err, errNotOurs) {
+		return "", nil
+	}
 	if err != nil {
 		return "", err
 	}
 	if event == "UserPromptSubmit" {
 		return "", onPrompt(db, task, run)
+	}
+	// agy's Stop payload carries no last_assistant_message; its reply is in the log.
+	if p.LastAssistantMessage == "" && run.Runner == "agy" {
+		if b, rerr := os.ReadFile(agy.BgLogPath(home, task.Key)); rerr == nil {
+			p.LastAssistantMessage = agy.LastTurnOutput(string(b))
+		}
 	}
 	// Before onStop: its status change fires the chat DM, which reads pr_url for the Open PR button.
 	prErr := refreshPR(db, task.ID)
@@ -143,6 +156,8 @@ func refreshPR(db *sql.DB, id int64) error {
 	return gh.SyncTask(ctx, db, t)
 }
 
+var errNotOurs = errors.New("session is not a Conveyor run")
+
 // resolveRun finds the run for the session, adopts a launching one, or creates an interactive run.
 func resolveRun(db *sql.DB, task store.Task, session string) (store.Run, error) {
 	runs, err := store.ListRuns(db, task.ID)
@@ -169,7 +184,12 @@ func resolveRun(db *sql.DB, task store.Task, session string) (store.Run, error) 
 			return r, store.UpdateRun(db, r)
 		}
 	}
-	// Only Claude calls hooks, so a run they create is a Claude run.
+	// Only sessions Conveyor opened in a terminal (runner.TerminalEnv) are runs; any other session in the
+	// worktree (an agent's `claude -p` probe, a hand-started claude) is not ours.
+	if os.Getenv("CONVEYOR_TERMINAL") == "" {
+		return store.Run{}, errNotOurs
+	}
+	// Only Claude (or agy) calls hooks; the run is a Claude one.
 	r, err := store.CreateRun(db, store.Run{TaskID: task.ID, Kind: "interactive", Mode: "fresh", Status: "running", SessionID: sp, Runner: "claude"})
 	if err == nil {
 		auditStart(task.ID, r)
@@ -184,8 +204,9 @@ func auditStart(taskID int64, r store.Run) {
 // holdReply keeps the reply of a Stop the completion check blocked on the still-running run, so the
 // run's final Stop posts it ahead of the fix-up message; often that blocked reply is the actual answer.
 func holdReply(db *sql.DB, run store.Run, msg string) error {
-	_, text, _ := statusblock.Parse(msg)
-	if text = strings.TrimSpace(text); text == "" {
+	b, text, _ := statusblock.Parse(msg)
+	// The block's repeatable lines ride along as a <held> tail; ProcessStop merges them into the final block.
+	if text = strings.TrimSpace(text + "\n\n" + b.Held()); text == "" {
 		return nil
 	}
 	if run.FinalMessage != nil && *run.FinalMessage != "" {
@@ -232,7 +253,11 @@ func ProcessStop(db *sql.DB, task store.Task, run store.Run, lastAssistantMessag
 	}
 	// Still running with a final message: replies of Stops the completion check blocked (holdReply).
 	if held := deref(run.FinalMessage); run.Status == "running" && held != "" {
-		final = strings.TrimSpace(held + "\n\n" + final)
+		prior, text := statusblock.ExtractHeld(held)
+		final = strings.TrimSpace(text + "\n\n" + final)
+		prior.Merge(block) // held lines first, then the final block's
+		block.Learnings, block.Decisions, block.Findings = prior.Learnings, prior.Decisions, prior.Findings
+		block.Disputes, block.Undisputes, block.Spawn = prior.Disputes, prior.Undisputes, prior.Spawn
 	}
 	if transcriptPath != "" {
 		if u, err := transcript.Sum(transcriptPath, run.Prompt); err == nil {
@@ -245,8 +270,11 @@ func ProcessStop(db *sql.DB, task store.Task, run store.Run, lastAssistantMessag
 		if w, err := transcript.CountWaste(transcriptPath, run.Prompt); err == nil {
 			run.HookDenials, run.Rereads = int64(w.HookDenials), int64(w.Rereads)
 			run.DupBash, run.BigResults = int64(w.DupBash), int64(w.BigResults)
+			b, _ := json.Marshal(w.Failures) // "{}" when scanned and clean, so runs_with_data counts scanned runs
+			run.ToolFailures = string(b)
 		} // a read error is already recorded by Sum above
 	}
+	endedBefore := run.EndedAt != nil // a Stop after the run already ended is a new turn, not a rewrite of the earlier reply
 	run.FinalMessage = &final
 	ended := time.Now().UTC().Format(time.RFC3339)
 	run.Status, run.EndedAt = "finished", &ended
@@ -273,13 +301,21 @@ func ProcessStop(db *sql.DB, task store.Task, run store.Run, lastAssistantMessag
 	if run.Kind != "auto" {
 		return settleInteractive(db, task)
 	}
+	if !hasBlock { // the task goes to needs_you; the event says why (agy may not have flushed its log yet)
+		store.RecordEvent(db, task.ID, "error", fmt.Sprintf("run %d (%s) ended without a <conveyor> status block (final message: %d chars)", run.ID, run.Runner, len(final)))
+	}
 
 	body := final
 	if body == "" && hasBlock {
 		body = block.Summary
 	}
 	if body != "" {
-		if _, err := store.PostRunComment(db, store.Comment{TaskID: task.ID, Author: store.AuthorAgent, Body: body, RunID: &run.ID}); err != nil {
+		c := store.Comment{TaskID: task.ID, Author: store.AuthorAgent, Body: body, RunID: &run.ID}
+		post := store.PostRunComment
+		if endedBefore {
+			post = store.AddComment
+		}
+		if _, err := post(db, c); err != nil {
 			return err
 		}
 	}
@@ -296,7 +332,7 @@ func ProcessStop(db *sql.DB, task store.Task, run store.Run, lastAssistantMessag
 			return err
 		}
 	}
-	core.ApplyDecisionLines(db, task.ID, block.Decisions, block.Disputes, block.Undisputes)
+	core.ApplyDecisionLines(db, task.ID, block.Decisions, block.Findings, block.Disputes, block.Undisputes)
 	for _, s := range block.Spawn {
 		if err := store.RecordEvent(db, task.ID, "spawn", s); err != nil {
 			return err
@@ -324,8 +360,14 @@ func ProcessStop(db *sql.DB, task store.Task, run store.Run, lastAssistantMessag
 	switch {
 	case len(pending) > 0:
 		to = store.StatusTodo
+	case brief.Precheck(task, []store.Run{run}, "").Reread: // edited by someone else mid-run: the next run's start check says so
+		to = store.StatusTodo
 	case !hasBlock && bgPending(transcriptPath, run.Prompt):
 		return nil // waiting on its own background job; its completion wakes the session and Stops again
+	case hasBlock && block.Status == "done" && approachRun(db, task, run):
+		// The brief asked this run for an Approach and no block; a done block must not skip the human's ack.
+		task.ConsecutiveFailures = 0
+		store.RecordEvent(db, task.ID, "approach_hold", "first-run Approach ended with status: done; waiting for the human's ack")
 	case hasBlock && block.Status == "done":
 		to = store.StatusReview
 		task.ConsecutiveFailures = 0
@@ -358,6 +400,24 @@ func ProcessStop(db *sql.DB, task store.Task, run store.Run, lastAssistantMessag
 	}
 	_, err = store.UpdateTaskStatus(db, task.ID, to, store.ActorSystem)
 	return err
+}
+
+// approachRun: the run's brief carried the Approach rule (the task's first run, brief.NeedsApproach).
+// Epics are left out: a gate-off epic's charting run starts its flow without waiting.
+func approachRun(db *sql.DB, task store.Task, run store.Run) bool {
+	if store.IsEpic(task) || !brief.NeedsApproach(task) {
+		return false
+	}
+	runs, err := store.ListRuns(db, task.ID)
+	if err != nil {
+		return false
+	}
+	for _, r := range runs {
+		if r.ID < run.ID {
+			return false
+		}
+	}
+	return true
 }
 
 // settleInteractive hands a running task back once an outside (manual) session goes idle, so

@@ -38,7 +38,7 @@ func TestRenderGolden(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, l := range []string{"epic:os-4", "epic_kind:build", "repo:api", "skill:tdd", "skill:grilling"} {
+	for _, l := range []string{"epic:os-4", "epic_kind:build", "jira:OS-9", "repo:api", "skill:tdd", "skill:grilling"} {
 		store.AddLabel(db, tk.ID, l)
 	}
 	wt, pr := "/ws/CV-1A/api", "https://example.com/pr/1"
@@ -47,6 +47,10 @@ func TestRenderGolden(t *testing.T) {
 	for i, s := range []string{"first", "second\nline two", "third", "fourth"} {
 		run, _ := store.CreateRun(db, store.Run{TaskID: tk.ID, Kind: "auto", Mode: "fresh", Status: "launching"})
 		run.Summary = &s
+		if i == 1 {
+			bs, er := "failed", "exit 1:\ntests failed"
+			run.BlockStatus, run.Error = &bs, &er
+		}
 		if i == 3 {
 			st, nx, cr := "branch cv/CV-1-login, tests: pass", "wire up UI", "- [x] AC1 - done\n- [ ] AC2 - todo"
 			run.State, run.Next, run.Criteria = &st, &nx, &cr
@@ -119,7 +123,7 @@ func TestSettingsShapeBrief(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	tk := store.Task{Key: "CV-3", Title: "T", Labels: []string{"small"}}
+	tk := store.Task{Key: "CV-3", Title: "T", Labels: []string{"approach_discussed"}}
 	store.SetSetting(db, "brief_extra_rules", "- Be kind.")
 	store.SetSetting(db, "pr_comment_prefix", "bot: ")
 	got, err := Build(db, tk)
@@ -137,10 +141,33 @@ func TestSettingsShapeBrief(t *testing.T) {
 	if strings.Contains(got, "Labels:") {
 		t.Fatal("no labels, no Labels line")
 	}
-	tk.Labels = []string{"small", "epic_kind:grilling", "skill:grill-me"}
+	tk.Labels = []string{"approach_discussed", "epic_kind:grilling", "skill:grill-me"}
 	if got, _ = Build(db, tk); !strings.Contains(got, "Kind grilling: ") || !strings.Contains(got, "open no PR") ||
 		!strings.Contains(got, "Load these skills before starting: grill-me.") || strings.Contains(got, "Load the epic skill") {
 		t.Fatalf("kind/skills lines:\n%s", got)
+	}
+	tk.Labels = []string{"test:browser"}
+	if got, _ = Build(db, tk); !strings.Contains(got, "Browser test: ") || !strings.Contains(got, "~/work/scripts") {
+		t.Fatalf("browser rule missing:\n%s", got)
+	}
+	tk.Labels = []string{"reply:asd-ste100"}
+	if got, _ = Build(db, tk); !strings.Contains(got, "ASD-STE100: ") {
+		t.Fatalf("ASD-STE100 rule missing:\n%s", got)
+	}
+	tk.Labels = []string{"other"}
+	if got, _ = Build(db, tk); strings.Contains(got, "Browser test: ") || strings.Contains(got, "ASD-STE100") {
+		t.Fatal("label rule without the label")
+	}
+	for label, want := range map[string]bool{"playbook:superpowers": true, "playbook:default": false, "playbook:nope": false} {
+		tk.Labels = []string{label}
+		got, _ = Build(db, tk)
+		if has := strings.Contains(got, "follow its planners/superpowers.md"); has != want {
+			t.Fatalf("%s: playbook line = %v, want %v:\n%s", label, has, want, got)
+		}
+	}
+	rk := store.Task{ID: 1, Key: "CV-1", Labels: []string{"epic", "epic:os-4"}}
+	if got, _ = Build(db, rk); !strings.Contains(got, "run `conveyor epic status CV-1` first") {
+		t.Fatalf("root keeps the status step:\n%s", got)
 	}
 	d := []store.Comment{{Author: "human", Body: "a"}}
 	if got := FreshPrompt(tk, "/b.md", d, "{key}|{title}|{brief}|{comments}"); got != "CV-3|T|/b.md|- [human] a" {
@@ -195,6 +222,10 @@ func TestDecisionsSection(t *testing.T) {
 	if !strings.Contains(got, want) || strings.Index(got, "## Decisions") > strings.Index(got, "## Description") {
 		t.Fatalf("decisions block:\n%s", got)
 	}
+	store.AddEntry(db, tk.ID, store.AuthorAgent, store.KindFinding, "location filter drops old rows (source: review)")
+	if got, _ = Build(db, tk); !strings.Contains(got, "## Findings\n\n- D3 (agent): location filter drops old rows (source: review)\n") || strings.Contains(got, "## Decisions\n\n- D1 (agent): use sqlite — already a dependency\n  pitfall (human): we use a flat file here\n- D2 (human): no new table per kind — keep it small\n- D3") {
+		t.Fatalf("findings block:\n%s", got)
+	}
 	store.ClearDispute(db, tk.ID, a)
 	if got, _ = Build(db, tk); strings.Contains(got, "pitfall") {
 		t.Fatal("unmarked dispute still rendered")
@@ -237,7 +268,7 @@ func TestDecisionsCap(t *testing.T) {
 }
 
 func TestStatusBlockHelpMentionsDecisions(t *testing.T) {
-	if !strings.Contains(statusBlock, "decision: ") || !strings.Contains(statusBlock, "dispute: ") {
+	if !strings.Contains(statusBlock, "decision: ") || !strings.Contains(statusBlock, "dispute: ") || !strings.Contains(statusBlock, "finding: ") {
 		t.Fatal("status block help must teach decision/dispute lines")
 	}
 }
@@ -259,19 +290,32 @@ func TestApproachRule(t *testing.T) {
 	}
 	has := func(tk store.Task) bool {
 		got, _ := Build(db, tk)
-		return strings.Contains(got, "post an Approach")
+		return strings.Contains(got, "reply with an Approach")
 	}
 	if !has(mk("add a thing")) {
 		t.Error("first run of a plain task needs the Approach rule")
 	}
-	if has(mk("add a thing", "small")) {
-		t.Error("small tasks skip the Approach")
+	if got, _ := Build(db, mk("draw it")); !strings.Contains(got, "approach.html") || !strings.Contains(got, "![approach](") || !strings.Contains(got, "approach.svg") {
+		t.Error("the Approach leads with an interactive HTML diagram (SVG fallback) embedded in the reply (AC6)")
+	} else if !strings.Contains(got, "click") || !strings.Contains(got, "no external") {
+		t.Error("the HTML rule asks for click-to-highlight and no external loads")
+	} else if strings.Contains(got, "with Bash") {
+		t.Error("agents can Write in the workspace dir now; no Bash workaround")
+	}
+	if has(mk("add a thing", "approach_discussed")) {
+		t.Error("approach_discussed tasks skip the Approach")
 	}
 	if has(mk("add a thing\n\nApproach: edit x.go, reuse y()")) {
 		t.Error("a stated approach skips the step")
 	}
 	tk := mk("later run")
-	store.CreateRun(db, store.Run{TaskID: tk.ID})
+	run, _ := store.CreateRun(db, store.Run{TaskID: tk.ID, Status: "running"})
+	if !has(tk) {
+		t.Error("a re-render during the first run (the task page) keeps the Approach rule")
+	}
+	ended := "2026-01-01T00:00:00Z"
+	run.Status, run.EndedAt = "finished", &ended
+	store.UpdateRun(db, run)
 	if has(tk) {
 		t.Error("only the first run posts an Approach")
 	}
@@ -325,5 +369,14 @@ func TestTemplateCaps(t *testing.T) {
 			t.Fatalf("%s missing or out of order", h)
 		}
 		at = i
+	}
+}
+
+func TestHistoryKeepsErrorAfterLongSummary(t *testing.T) {
+	sum, bs, er := strings.Repeat("x", 500), "failed", "boom"
+	var b strings.Builder
+	history(&b, "##", []store.Run{{ID: 7, Summary: &sum, BlockStatus: &bs, Error: &er}}, nil)
+	if !strings.Contains(b.String(), "[failed]") || !strings.Contains(b.String(), "| error: boom") {
+		t.Fatalf("error dropped:\n%s", b.String())
 	}
 }

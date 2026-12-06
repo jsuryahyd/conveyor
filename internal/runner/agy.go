@@ -55,11 +55,11 @@ func (a *AgyRunner) AttachCommand(bgID string) string {
 }
 
 func (a *AgyRunner) ResumeCommand(sessionID, settingsPath string, addDirs []string) string {
-	return agy.ResumeCommand(sessionID, settingsPath, addDirs)
+	return TerminalEnv + agy.ResumeCommand(sessionID, settingsPath, addDirs)
 }
 
 func (a *AgyRunner) FreshCommand(settingsPath, briefPath string, addDirs []string) string {
-	return agy.FreshCommand(settingsPath, briefPath, addDirs)
+	return TerminalEnv + agy.FreshCommand(settingsPath, briefPath, addDirs)
 }
 
 func (a *AgyRunner) WriteSettings(home, conveyorBin string) (string, error) {

@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"text/tabwriter"
 	"time"
@@ -14,13 +15,14 @@ import (
 	"github.com/JayaSuryaOolio/conveyor/internal/core"
 	"github.com/JayaSuryaOolio/conveyor/internal/gh"
 	"github.com/JayaSuryaOolio/conveyor/internal/store"
+	"github.com/JayaSuryaOolio/conveyor/internal/workspace"
 )
 
 func init() {
-	register("task", runTask, "manage tasks (new|list|show|comment|move|set|repo|link|unlink|decision|parent|sessions|stop|cancel|done|sync|brief|log|attach|open|label|graph)")
+	register("task", runTask, "manage tasks (new|list|show|comment|message|move|set|repo|link|unlink|decision|parent|sessions|stop|cancel|done|sync|brief|precheck|log|attach|open|label|graph)")
 }
 
-const taskUsage = "usage: conveyor task new|list|show|comment|move|set|link|unlink|decision|parent|sessions|stop|cancel|done|sync|brief|log|attach|open|label|graph ..."
+const taskUsage = "usage: conveyor task new|list|show|comment|message|move|set|link|unlink|decision|parent|sessions|stop|cancel|done|sync|brief|log|attach|open|label|graph ..."
 
 func runTask(home string, args []string) error {
 	if len(args) == 0 {
@@ -37,6 +39,8 @@ func runTask(home string, args []string) error {
 			return taskShow(s, rest)
 		case "comment":
 			return taskComment(s, rest)
+		case "message":
+			return taskMessage(s, rest)
 		case "move":
 			stop := len(rest) == 3 && rest[2] == "--stop"
 			if len(rest) != 2 && !stop {
@@ -100,6 +104,11 @@ func runTask(home string, args []string) error {
 				return fmt.Errorf("usage: conveyor task brief KEY [--preview]")
 			}
 			return taskBrief(s, rest[0])
+		case "precheck":
+			if len(rest) != 1 {
+				return fmt.Errorf("usage: conveyor task precheck KEY")
+			}
+			return taskPrecheck(s, rest[0])
 		case "sync":
 			if len(rest) != 1 {
 				return fmt.Errorf("usage: conveyor task sync KEY")
@@ -301,25 +310,46 @@ func taskShow(s *core.Service, args []string) error {
 	if *runs {
 		fmt.Fprintln(out, "\nruns:")
 		for _, r := range rs {
-			fmt.Fprintf(out, "#%d %s/%s %s peak=%d calls=%d denials=%d rereads=%d dupbash=%d big=%d %s\n", r.ID, r.Kind, r.Mode, r.Status,
+			fmt.Fprintf(out, "#%d %s/%s %s model=%s peak=%d calls=%d denials=%d rereads=%d dupbash=%d big=%d %s\n", r.ID, r.Kind, r.Mode, r.Status, r.Model,
 				r.CtxPeak, r.APICalls, r.HookDenials, r.Rereads, r.DupBash, r.BigResults, deref(r.Summary))
 		}
 	}
 	return nil
 }
 
-// taskComment posts a human comment. Once a PR of the task is merged it starts
-// a follow-up sub-task, unless --ask (requeue to answer) or --note (just comment).
+// commentAuthor picks who a CLI comment is from: --as, else an agent inside a Conveyor session
+// ($CONVEYOR_HOOKS, set by its settings) and a human anywhere else. An agent comment never requeues.
+func commentAuthor(as string) (string, error) {
+	switch as {
+	case "":
+		if os.Getenv("CONVEYOR_HOOKS") != "" {
+			return store.AuthorAgent, nil
+		}
+		return store.AuthorHuman, nil
+	case store.AuthorHuman, store.AuthorAgent:
+		return as, nil
+	}
+	return "", fmt.Errorf("--as must be human or agent, got %q", as)
+}
+
+// taskComment posts a comment (human, or agent from an agent session, see commentAuthor). Once a PR of the task is merged it starts
+// a follow-up sub-task, unless --ask (requeue to answer) or --note (just comment). From an agent session
+// on another task's key (no --as), it is sent as a task message from the session's task (see taskMessage).
 func taskComment(s *core.Service, args []string) error {
 	fs := flag.NewFlagSet("task comment", flag.ContinueOnError)
 	ask := fs.Bool("ask", false, "after a merged PR: requeue the task to answer, without changing code")
 	note := fs.Bool("note", false, "after a merged PR: only add the comment")
+	as := fs.String("as", "", "author: human|agent (default: agent inside a Conveyor session, else human)")
 	args, err := parseArgs(fs, args)
 	if err != nil {
 		return err
 	}
 	if len(args) != 2 || *ask && *note {
-		return fmt.Errorf("usage: conveyor task comment KEY <text|-> [--ask|--note]")
+		return fmt.Errorf("usage: conveyor task comment KEY <text|-> [--ask|--note] [--as human|agent]")
+	}
+	author, err := commentAuthor(*as)
+	if err != nil {
+		return err
 	}
 	after := core.FollowUp
 	if *ask {
@@ -334,7 +364,55 @@ func taskComment(s *core.Service, args []string) error {
 		}
 		body = strings.TrimSpace(body)
 	}
-	_, err = s.AddComment(args[0], store.AuthorHuman, body, after)
+	// An agent session commenting on another task means to reach that task's agent: send it as a task
+	// message from the session's task, which wakes the target. An agent comment would sit unread.
+	if cwd, _ := os.Getwd(); *as == "" && author == store.AuthorAgent {
+		from := workspace.KeyFromCwd(s.Home, cwd)
+		if _, err := store.GetTaskByKey(s.DB, from); err == nil && !strings.EqualFold(from, args[0]) {
+			res, err := s.Message(from, args[0], body, after, false)
+			if err == nil {
+				fmt.Fprintln(out, res)
+			}
+			return err
+		}
+	}
+	_, err = s.AddComment(args[0], author, body, after)
+	return err
+}
+
+// taskMessage sends text from one task to another: a system comment "from FROM" in the target's
+// thread, delivered like any comment. FROM defaults to the task whose workspace holds the cwd, so an
+// agent session needs no flag. --reply makes the dispatcher send the target's answer back (core.TickReplies).
+func taskMessage(s *core.Service, args []string) error {
+	cwd, _ := os.Getwd()
+	fs := flag.NewFlagSet("task message", flag.ContinueOnError)
+	from := fs.String("from", workspace.KeyFromCwd(s.Home, cwd), "sending task key (default: the task whose workspace holds the cwd)")
+	ask := fs.Bool("ask", false, "after a merged PR: requeue the task to answer, without changing code")
+	note := fs.Bool("note", false, "after a merged PR: only add the message")
+	reply := fs.Bool("reply", false, "send the target's answer back to FROM when the run that reads it ends")
+	args, err := parseArgs(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(args) != 2 || *ask && *note || *from == "" {
+		return fmt.Errorf("usage: conveyor task message TO <text|-> [--from KEY] [--reply] [--ask|--note]")
+	}
+	after := core.FollowUp
+	if *ask {
+		after = core.Ask
+	} else if *note {
+		after = core.Note
+	}
+	body := args[1]
+	if body == "-" {
+		if body, err = readText("-"); err != nil {
+			return fmt.Errorf("read stdin: %w", err)
+		}
+	}
+	res, err := s.Message(*from, args[0], strings.TrimSpace(body), after, *reply)
+	if err == nil {
+		fmt.Fprintln(out, res)
+	}
 	return err
 }
 
@@ -347,7 +425,7 @@ func taskSet(s *core.Service, args []string) error {
 	pr := fs.String("pr", "", "PR URL (empty clears it)")
 	model := fs.String("model", "", "model override (empty clears it); see `conveyor models`")
 	runner := fs.String("runner", "", "runner override (claude, agy; empty resets to default)")
-	desc := fs.String("desc", "", "description; once a run saw the old one, a system comment quotes it for the next run")
+	desc := fs.String("desc", "", "description; the old one is kept with who replaced it (see `conveyor task precheck`)")
 	descFile := fs.String("desc-file", "", "read the description from a file")
 	pos, err := parseArgs(fs, args)
 	if err != nil {
@@ -365,7 +443,7 @@ func taskSet(s *core.Service, args []string) error {
 		given["desc"] = true
 	}
 	if given["desc"] {
-		if err := s.SetTaskDescription(pos[0], *desc); err != nil {
+		if err := s.SetTaskDescription(pos[0], *desc, editor(s.Home)); err != nil {
 			return err
 		}
 	}
@@ -526,6 +604,34 @@ func createdBy(parent string) string {
 	return "human"
 }
 
+// editor attributes a CLI description edit: an agent session (Conveyor's settings set CONVEYOR_HOOKS,
+// Claude Code sets CLAUDECODE) is "agent:<KEY>" when its cwd is under <home>/workspaces/<KEY>, else
+// "agent"; anything else is the human.
+func editor(home string) string {
+	if os.Getenv("CONVEYOR_HOOKS") == "" && os.Getenv("CLAUDECODE") == "" {
+		return "human"
+	}
+	if wd, err := os.Getwd(); err == nil {
+		if rel, err := filepath.Rel(filepath.Join(home, "workspaces"), wd); err == nil && rel != "." && !strings.HasPrefix(rel, "..") {
+			return "agent:" + strings.Split(rel, string(filepath.Separator))[0]
+		}
+	}
+	return "agent"
+}
+
+// taskPrecheck prints the start check the dispatcher runs before the task's next run (brief.RunPrecheck).
+func taskPrecheck(s *core.Service, key string) error {
+	t, err := store.GetTaskByKey(s.DB, key)
+	if err != nil {
+		return err
+	}
+	c, err := brief.RunPrecheck(s.DB, s.Home, t)
+	if err != nil {
+		return err
+	}
+	return printJSON(c)
+}
+
 // withStopHint tells the CLI user how to confirm a move that ends running runs.
 func withStopHint(err error) error {
 	var a *core.ActiveRunsError
@@ -578,7 +684,7 @@ func taskDecision(s *core.Service, args []string) error {
 	case "list":
 		ds, err := s.Decisions(key)
 		for _, d := range ds {
-			fmt.Fprintf(out, "D%d (%s): %s\n", d.ID, d.Author, d.Body)
+			fmt.Fprintf(out, "D%d (%s, %s): %s\n", d.ID, d.Author, d.Kind, d.Body)
 			if d.DisputedBy != "" {
 				fmt.Fprintf(out, "  pitfall (%s): %s\n", d.DisputedBy, d.Dispute)
 			}
