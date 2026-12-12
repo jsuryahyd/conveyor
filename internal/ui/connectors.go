@@ -12,7 +12,6 @@ import (
 	"github.com/JayaSuryaOolio/conveyor/internal/core"
 	"github.com/JayaSuryaOolio/conveyor/internal/runner"
 	"github.com/JayaSuryaOolio/conveyor/internal/store"
-	"github.com/wailsapp/wails/v2/pkg/runtime"
 )
 
 // ListConnectors returns the configured apps.
@@ -50,7 +49,7 @@ func (a *App) ExportConnector(name string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	path, err := runtime.SaveFileDialog(a.ctx, runtime.SaveDialogOptions{Title: "Export manifest", DefaultFilename: strings.Join(strings.Fields(name), "-") + ".json"})
+	path, err := a.host.SaveFile("Export manifest", strings.Join(strings.Fields(name), "-")+".json")
 	if err != nil || path == "" {
 		return "", err
 	}

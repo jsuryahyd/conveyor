@@ -80,13 +80,13 @@ export function fmtDuration(start: string, end?: string | null): string {
 
 export const STATUS_LABEL: Record<string, string> = {
     backlog: 'Backlog', todo: 'Todo', running: 'Running', needs_you: 'Needs you',
-    review: 'Review', done: 'Done', failed: 'Failed', cancelled: 'Cancelled',
+    review: 'Review', done: 'Done', failed: 'Failed', cancelled: 'Cancelled', archived: 'Archived',
 }
 export const ALL_STATUSES = Object.keys(STATUS_LABEL)
 
 export const STATUS_COLOR: Record<string, string> = {
     backlog: 'gray', todo: 'blue', running: 'cyan', needs_you: 'orange',
-    review: 'violet', done: 'green', failed: 'red', cancelled: 'gray',
+    review: 'violet', done: 'green', failed: 'red', cancelled: 'gray', archived: 'gray',
 }
 
 /** "5m ago" / "in 5m" style relative time; pair with fmtTime for the absolute one. */

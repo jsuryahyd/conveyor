@@ -73,7 +73,7 @@ func (s *Service) EpicRestart(key, reason string) error {
 		return err
 	}
 	for _, k := range kids {
-		if k.Status == store.StatusDone || k.Status == store.StatusCancelled {
+		if k.Status == store.StatusDone || k.Status == store.StatusCancelled || k.Status == store.StatusArchived { // parked children stay parked
 			continue
 		}
 		if err := s.Cancel(k.Key); err != nil {

@@ -112,7 +112,7 @@ func TestReviewCheckPostsOnceThenBacksOff(t *testing.T) {
 // CV-226: an unresolved thread older than the watermark is sent again until the agent replies in it.
 func TestReviewCheckResendsUnresolvedThread(t *testing.T) {
 	thread := `{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[
- {"isResolved":false,"comments":{"nodes":[{"databaseId":11}]}}]}}}}}`
+ {"id":"PRRT_1","isResolved":false,"comments":{"nodes":[{"databaseId":11}]}}]}}}}}`
 	old := `{"id":11,"body":"nil deref","path":"a.go","line":3,"user":{"login":"bob"}}`
 	dir := fakeAPI(t, `[]`, `[`+old+`]`, thread)
 	svc, tk := reviewTask(t)
@@ -124,7 +124,7 @@ func TestReviewCheckResendsUnresolvedThread(t *testing.T) {
 		t.Fatal(err)
 	}
 	cs, _ := store.ListComments(svc.DB, tk.ID)
-	if len(cs) != 1 || !strings.Contains(cs[0].Body, "> a.go:3 (bob), still unresolved\nnil deref") {
+	if len(cs) != 1 || !strings.Contains(cs[0].Body, "> a.go:3 (bob), still unresolved, thread PRRT_1\nnil deref") {
 		t.Fatalf("unresolved thread not resent: %+v", cs)
 	}
 	// The agent replied in the thread: quiet until the reviewer answers.
@@ -342,7 +342,7 @@ func TestReviewHeaderByReviewerKind(t *testing.T) {
 			if got := strings.Contains(b, "do not resolve"); got != c.wantHuman {
 				t.Errorf("human rule present=%v in %q", got, b)
 			}
-			if got := strings.Contains(b, "then resolve it"); got != c.wantBot {
+			if got := strings.Contains(b, "Do not resolve the thread"); got != c.wantBot {
 				t.Errorf("bot rule present=%v in %q", got, b)
 			}
 			if !strings.Contains(b, "Decision needed:") {

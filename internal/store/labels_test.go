@@ -30,7 +30,7 @@ func TestLabels(t *testing.T) {
 	if got, _ := TaskLabels(db, a.ID); !slices.Equal(got, []string{"bug"}) {
 		t.Fatalf("after remove = %v", got)
 	}
-	if all, _ := ListLabels(db); !slices.Equal(all, []string{"approved", "archived", "bug", "ui"}) {
+	if all, _ := ListLabels(db); !slices.Equal(all, []string{"approved", "archived", "bug", "reply:asd-ste100", "spec:asd-ste100", "ui"}) {
 		t.Fatalf("all = %v", all)
 	}
 }
@@ -38,15 +38,18 @@ func TestLabels(t *testing.T) {
 func TestReservedLabels(t *testing.T) {
 	db := openTest(t)
 	a := mkTask(t, db, StatusBacklog)
-	for _, n := range []string{"Archived", "APPROVED", " Archived "} {
-		if err := AddLabel(db, a.ID, n); err == nil {
-			t.Errorf("%q accepted", n)
+	for _, n := range []string{"Archived", " archived ", "SPEC:ASD-STE100", "Reply:asd-ste100"} {
+		if err := AddLabel(db, a.ID, n); err != nil {
+			t.Fatalf("%q: %v", n, err)
 		}
 	}
-	if err := AddLabel(db, a.ID, " archived "); err != nil {
-		t.Fatal(err)
-	}
-	if got, _ := TaskLabels(db, a.ID); !slices.Equal(got, []string{"archived"}) {
+	if got, _ := TaskLabels(db, a.ID); !slices.Equal(got, []string{"archived", "reply:asd-ste100", "spec:asd-ste100"}) {
 		t.Fatalf("labels = %v", got)
+	}
+	ls, _ := ListLabels(db)
+	for _, n := range ReservedLabels {
+		if n != LabelStack && !slices.Contains(ls, n) {
+			t.Errorf("%q not seeded for the dropdown: %v", n, ls)
+		}
 	}
 }

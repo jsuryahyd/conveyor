@@ -1,7 +1,7 @@
 import {useEffect, useState} from 'react'
-import {ActionIcon, Checkbox, Code, MultiSelect, PasswordInput, ScrollArea, SegmentedControl, Select, SelectProps, SimpleGrid, Table, TagsInput, Tabs, TextInput, Textarea, Title, Tooltip} from '@mantine/core'
+import {ActionIcon, Checkbox, Code, MultiSelect, Paper, PasswordInput, ScrollArea, SegmentedControl, Select, SelectProps, SimpleGrid, Table, TagsInput, Tabs, TextInput, Textarea, Title, Tooltip} from '@mantine/core'
 import {Button, Group, Modal, Stack, Text} from './ui'
-import {IconAdjustments} from '@tabler/icons-react'
+import {IconAdjustments, IconSearch} from '@tabler/icons-react'
 import {AddLabel, AddRepo, CreateTask, ExportState, GetPromptDefaults, GetTask, GetSettings, ImportState, ListAgents, ListCLIAgents, ListLabels, ListModels, ListRepos, PreviewBrief, Requirements, ShellPATHError, SetRepoCheckCommand, SetRepoSetupScript, SetSetting, SetTaskAgent, SetTaskModel, SetTaskRunner} from '../wailsjs/go/ui/App'
 import {core, store} from '../wailsjs/go/models'
 import {Nav, PlaybookSelect, errMsg, toast} from './components'
@@ -146,38 +146,53 @@ function Repos() {
     const {data, error, reload} = useData(ListRepos, [])
     const [path, setPath] = useState('')
     const [name, setName] = useState('')
+    const [q, setQ] = useState('')
+    // Local filter on name/path/branch. Refactor: share with other list pages if they gain a search box.
+    const needle = q.trim().toLowerCase()
+    const match = (r: store.Repo) => !needle || [r.name, r.path, r.default_branch].some(v => v.toLowerCase().includes(needle))
     return (
         <Stack>
             <Text size="xs" tone="muted">Each repo's setup script runs with bash in every new worktree before the agent starts (stdin closed, 10 min limit), e.g. to build a nix-direnv dev shell. A failure fails the launch and the script reruns on the next one. Log: workspaces/&lt;KEY&gt;/setup-&lt;repo&gt;.log.</Text>
             {error && <Text tone="danger">{error}</Text>}
-            {data?.map(r => <RepoRow key={r.id} r={r} reload={reload}/>)}
-            <Group align="start" wrap={false}>
-                <TextInput style={{flex: 2}} placeholder="/path/to/clone" value={path} onChange={e => setPath(e.target.value)}/>
-                <TextInput style={{flex: 1}} placeholder="name (optional)" value={name} onChange={e => setName(e.target.value)}/>
-                <Button onClick={() => AddRepo(path, name).then(() => { setPath(''); setName(''); reload() }, errMsg)}>Add</Button>
-            </Group>
+            {/* Add form sits on top so it never scrolls off with a long list. */}
+            <Paper withBorder radius="md" p="sm" bg="var(--mantine-color-default-hover)">
+                <Stack gap="xs">
+                    <Text size="sm" weight={500}>Add repo</Text>
+                    <Group align="start" wrap={false}>
+                        <TextInput style={{flex: 2}} aria-label="Repo path" placeholder="/path/to/clone" value={path} onChange={e => setPath(e.target.value)}/>
+                        <TextInput style={{flex: 1}} aria-label="Repo name" placeholder="name (optional)" value={name} onChange={e => setName(e.target.value)}/>
+                        <Button onClick={() => AddRepo(path, name).then(() => { setPath(''); setName(''); reload() }, errMsg)}>Add</Button>
+                    </Group>
+                </Stack>
+            </Paper>
+            <TextInput size="xs" leftSection={<IconSearch size={14}/>} aria-label="Search repos" placeholder={`Search ${data?.length ?? 0} repos…`} value={q} onChange={e => setQ(e.target.value)}/>
+            {/* Rows stay mounted (just hidden) so unsaved edits survive filtering. */}
+            {data?.map(r => <RepoRow key={r.id} r={r} reload={reload} hidden={!match(r)}/>)}
+            {data && !data.some(match) && <Text size="sm" tone="muted">No repos match "{q}".</Text>}
         </Stack>
     )
 }
 
-function RepoRow({r, reload}: {r: store.Repo; reload: () => void}) {
+function RepoRow({r, reload, hidden}: {r: store.Repo; reload: () => void; hidden: boolean}) {
     const [val, setVal] = useState(r.setup_script)
     const [chk, setChk] = useState(r.check_command)
-    return (<Stack gap="xs">
-        <Group wrap={false} align="end">
-            <Textarea style={{flex: 1}} autosize minRows={2} maxRows={10} value={val} onChange={e => setVal(e.target.value)}
-                      styles={{input: {fontFamily: 'var(--mantine-font-family-monospace)'}}}
-                      label={<>{r.name} <Text span tone="muted" size="xs">{r.default_branch} · {r.path}</Text></>}
-                      placeholder="direnv allow . && direnv exec . true"/>
-            <Button disabled={val === r.setup_script} onClick={() => SetRepoSetupScript(r.name, val).then(reload, errMsg)}>Save</Button>
-        </Group>
-        <Group wrap={false} align="end">
-            <TextInput style={{flex: 1}} value={chk} onChange={e => setChk(e.target.value)}
-                       label="Check command" description="Only Bash calls containing this count as running the repo's tests after an edit; empty falls back to keywords (test, build, lint...)."
-                       placeholder="make test"/>
-            <Button disabled={chk === r.check_command} onClick={() => SetRepoCheckCommand(r.name, chk).then(reload, errMsg)}>Save</Button>
-        </Group>
-    </Stack>)
+    return (<Paper withBorder radius="md" p="sm" shadow="xs" display={hidden ? 'none' : undefined}>
+        <Stack gap="sm">
+            <Group gap="xs"><Text weight={600}>{r.name}</Text><Text span tone="muted" size="xs">{r.default_branch} · {r.path}</Text></Group>
+            <Group wrap={false} align="end">
+                <Textarea style={{flex: 1}} autosize minRows={2} maxRows={10} value={val} onChange={e => setVal(e.target.value)}
+                          styles={{input: {fontFamily: 'var(--mantine-font-family-monospace)'}}}
+                          label="Setup script" placeholder="direnv allow . && direnv exec . true"/>
+                <Button disabled={val === r.setup_script} onClick={() => SetRepoSetupScript(r.name, val).then(reload, errMsg)}>Save</Button>
+            </Group>
+            <Group wrap={false} align="end">
+                <TextInput style={{flex: 1}} value={chk} onChange={e => setChk(e.target.value)}
+                           label="Check command" description="Only Bash calls containing this count as running the repo's tests after an edit; empty falls back to keywords (test, build, lint...)."
+                           placeholder="make test"/>
+                <Button disabled={chk === r.check_command} onClick={() => SetRepoCheckCommand(r.name, chk).then(reload, errMsg)}>Save</Button>
+            </Group>
+        </Stack>
+    </Paper>)
 }
 
 export type Field = {k: string; label: string; desc: string; kind?: "area" | "md" | "model" | "runner" | "secret"}

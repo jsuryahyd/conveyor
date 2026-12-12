@@ -24,13 +24,15 @@ fi
 command -v gh >/dev/null || echo "warning: gh not found; PR tracking will not work" >&2
 command -v wails >/dev/null || go install "github.com/wailsapp/wails/v2/cmd/wails@$(go list -m -f '{{.Version}}' github.com/wailsapp/wails/v2)"
 
-echo "==> CLI"
-mkdir -p "$BIN_DIR"
-GOBIN="$BIN_DIR" go install ./cmd/conveyor
-
 echo "==> App"
 git fetch --tags --quiet || echo "warning: could not fetch tags; version may be stale" >&2
-wails build -clean -ldflags "-X github.com/JayaSuryaOolio/conveyor/internal/ui.Version=$(git describe --tags --always --dirty)"
+version_flag="-X github.com/JayaSuryaOolio/conveyor/internal/ui.Version=$(git describe --tags --always --dirty)"
+wails build -clean -ldflags "$version_flag"
+
+echo "==> CLI"
+# After the app: the CLI embeds frontend/dist too (conveyor serve), which the app build has just produced.
+mkdir -p "$BIN_DIR"
+GOBIN="$BIN_DIR" go install -ldflags "$version_flag" ./cmd/conveyor
 git checkout -- frontend/dist/.gitkeep 2>/dev/null || true
 git checkout -- frontend/package.json.md5 2>/dev/null || true # rewritten on every build; frontend/wailsjs is gitignored
 if [ -d build/bin/Conveyor.app ]; then

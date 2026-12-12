@@ -7,8 +7,10 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/JayaSuryaOolio/conveyor/internal/harness"
 	"github.com/JayaSuryaOolio/conveyor/internal/store"
 	"github.com/JayaSuryaOolio/conveyor/internal/transcript"
+	"github.com/JayaSuryaOolio/conveyor/internal/workspace"
 )
 
 func gitT(t *testing.T, dir string, args ...string) {
@@ -237,5 +239,96 @@ func TestApproachRunSkipsCompletionCheck(t *testing.T) {
 	}
 	if got := e.status(t).Status; got != store.StatusNeedsYou {
 		t.Fatalf("status %s, want needs_you", got)
+	}
+}
+
+// A run that adds no commits owes no PR for older ones; a moved head owes it again; a reset back to the stored sha is not a move.
+func TestCompletionGapsScopedToRunHead(t *testing.T) {
+	e := setup(t, store.StatusRunning)
+	wt, tr := e.worktree(t)
+	os.WriteFile(filepath.Join(wt, "x.go"), []byte("package x\n"), 0o644)
+	gitT(t, wt, "add", ".")
+	gitT(t, wt, "commit", "-qm", "work")
+	gitT(t, wt, "push", "-q", "-u", "origin", tr.Branch)
+	e.run(t, "auto", "finished", "S0", "p")
+	task := e.status(t)
+	if err := harness.RecordHeads(e.db, task); err != nil {
+		t.Fatal(err)
+	}
+	r := e.run(t, "auto", "running", "S1", "p")
+	md := filepath.Join(wt, "CLAUDE.md")
+	e.fireOut(t, "InstructionsLoaded", map[string]any{"session_id": "S1", "file_path": md})
+	p := payload{LastAssistantMessage: doneMsg}
+	gaps := func() []string {
+		g, err := completionGaps(e.db, e.status(t), r, p, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return g
+	}
+	if g := gaps(); len(g) != 0 {
+		t.Fatalf("no new commits, yet gaps %q", g)
+	}
+	old, _ := workspace.Git(wt, "rev-parse", "HEAD")
+	os.WriteFile(filepath.Join(wt, "y.go"), []byte("package y\n"), 0o644)
+	gitT(t, wt, "add", ".")
+	gitT(t, wt, "commit", "-qm", "more")
+	gitT(t, wt, "push", "-q", "origin", tr.Branch)
+	if g := gaps(); len(g) != 1 || !strings.Contains(g[0], "no PR") {
+		t.Fatalf("moved head: %q", g)
+	}
+	gitT(t, wt, "reset", "-q", "--hard", old)
+	if g := gaps(); len(g) != 0 {
+		t.Fatalf("reset to the stored sha: %q", g)
+	}
+	store.AddLabel(e.db, e.task.ID, "epic_kind:research")
+	gitT(t, wt, "revert", "--no-edit", "-n", "HEAD")
+	if g := gaps(); len(g) != 0 { // dirty tree, but research tasks are not gated
+		t.Fatalf("research gated: %q", g)
+	}
+}
+
+func TestUnloopedEdit(t *testing.T) {
+	edit := transcript.ToolUse{Name: "Edit", FilePath: "a.go"}
+	agent := transcript.ToolUse{Name: "Agent"}
+	if got := harness.UnloopedEdit([]transcript.ToolUse{edit}); got != "a.go" {
+		t.Errorf("edit without a subagent: %q", got)
+	}
+	if got := harness.UnloopedEdit([]transcript.ToolUse{edit, agent}); got != "" {
+		t.Errorf("reviewed: %q", got)
+	}
+	if got := harness.UnloopedEdit([]transcript.ToolUse{edit, agent, edit}); got != "a.go" {
+		t.Errorf("edited after the review: %q", got)
+	}
+	if got := harness.UnloopedEdit([]transcript.ToolUse{agent}); got != "" {
+		t.Errorf("no code edit: %q", got)
+	}
+}
+
+// The review loop is owed on the first run that ends done after code edits, not on later follow-ups.
+func TestCompletionGapsLoopOwedOnce(t *testing.T) {
+	e := setup(t, store.StatusRunning)
+	wt, tr := e.worktree(t)
+	os.WriteFile(filepath.Join(wt, "x.go"), []byte("package x\n"), 0o644)
+	gitT(t, wt, "add", ".")
+	gitT(t, wt, "commit", "-qm", "work")
+	gitT(t, wt, "push", "-q", "-u", "origin", tr.Branch)
+	url := "https://github.com/o/a/pull/1"
+	tr.PRURL = &url
+	store.UpdateTaskRepo(e.db, tr)
+	e.fireOut(t, "InstructionsLoaded", map[string]any{"session_id": "S1", "file_path": filepath.Join(wt, "CLAUDE.md")})
+	edit := `{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Edit","input":{"file_path":"x.go"}}]}}`
+	tp := writeTranscript(t, edit, `{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","input":{"command":"go test ./..."}}]}}`)
+	p := payload{LastAssistantMessage: doneMsg, TranscriptPath: tp}
+	r := e.run(t, "auto", "running", "S1", "p")
+	if g, err := completionGaps(e.db, e.status(t), r, p, true); err != nil || len(g) != 1 || !strings.Contains(g[0], "subagent") {
+		t.Fatalf("first code run: %q %v", g, err)
+	}
+	if err := harness.RecordHeads(e.db, e.status(t)); err != nil {
+		t.Fatal(err)
+	}
+	r2 := e.run(t, "auto", "running", "S1", "p")
+	if g, err := completionGaps(e.db, e.status(t), r2, p, true); err != nil || len(g) != 0 {
+		t.Fatalf("follow-up run: %q %v", g, err)
 	}
 }

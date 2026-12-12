@@ -34,7 +34,7 @@ Measured: 810 RTK-denied Bash calls in 113 of 120 sessions; 151 re-reads; 299 du
 |---|---|---|---|---|---|
 | CV-88A | Save `hook_denials`, `rereads`, `dup_bash`, `big_results` per run (measurement only) | not recorded | pending | unknown | 2026-11 |
 
-Open, not attempted: stop the user-level RTK deny-and-retry wrapper (largest waste; user config, for the human).
+Open, not attempted: stop the user-level RTK deny-and-retry wrapper (largest waste; user config, for the human). Week to 2026-12-08: 591 hook denials in 263 runs, 13-16 in the worst runs (CV-248 run 8, CV-225B1 run 4).
 Stuck-loop check (same failing Bash 3 times) and re-read of an unchanged large doc are not planned until the metrics
 above show them per run.
 
@@ -87,4 +87,5 @@ A retry's brief showed run summaries only, so the cause of the previous failure 
 |---|---|---|---|---|---|
 | CV-112D13 | Record `runs.model` at launch; `spec` grades build children easy/medium/hard and sets `--model` through `conveyor harness grade`; doctor compares outcomes by (runner, model) | easy-graded children on sonnet (claude) fail or requeue no more often than medium ones; `hard` on opus needs fewer runs per task than `hard` on sonnet did; `runs.model` is set on every new auto run | pending | Sonnet 5.5 | 2026-11 |
 | CV-260 | Epic-skill gap fired on 24 of 27 blocks for child runs, which only loaded it to satisfy the hook (16 of 27 did nothing else); a dirty uncommitted worktree never got a push/PR line (CV-258, CV-259 stopped at commit) | `completion_check` events with the skill gap drop to roots only; blocks on dirty worktrees name push/PR so fewer done runs end with a branch but no PR | pending | claude-sonnet-5-5 | 2026-12-03 |
-| CV-262 | Task page re-rendered BRIEF.md while the first run was live and dropped the Approach rule (CV-261: agent built, completion check then pushed it to commit and open PR #407); `completionGaps` now skips Approach runs and `brief.firstRun` keeps the rule for the whole first run | first runs of tasks without `approach_discussed` end in `needs_you` with no PR; no `completion_check` event on an Approach run | pending | claude-opus-5-5 | 2026-12-04 |
+| CV-262 | Task page re-rendered BRIEF.md while the first run was live and dropped the Approach rule (CV-261: agent built, completion check then pushed it to commit and open PR #407); `completionGaps` now skips Approach runs and `brief.firstRun` keeps the rule for the whole first run | first runs of tasks without `approach_discussed` end in `needs_you` with no PR; no `completion_check` event on an Approach run | pending (partial 2026-12-08: CV-265, CV-269, CV-270 ended run 1 in needs_you with no PR; merge and steering outcomes not yet measurable) | claude-opus-5-5 | 2026-12-04 |
+| CV-280 | CV-270C run 6 (no code change) was forced to open a PR for commits an earlier run left; review loop never checked | `completion_check` events for runs with an unchanged head drop to 0 for no-pr/unpushed; first code runs without a subagent after the last edit get one `loop` gap | to fill | n/a | 2026-12-11 |

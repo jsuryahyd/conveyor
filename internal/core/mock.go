@@ -46,6 +46,7 @@ var mockTasks = []mockTask{
 	{Title: "Failed: three launch failures", Status: "failed", Repos: []string{"mock-infra"}, Failures: 3,
 		Run: &mockRun{Status: "failed", Error: "claude exited 1: repo not trusted"}},
 	{Title: "Cancelled: superseded", Status: "cancelled", Repos: []string{"mock-api"}},
+	{Title: "Archived: parked idea", Status: "archived", Repos: []string{"mock-api"}},
 	{Title: "Parent epic", Status: "backlog", Repos: []string{"mock-api"}},
 	{Title: "Child of epic", Status: "todo", Repos: []string{"mock-api"}, Parent: 10},
 }

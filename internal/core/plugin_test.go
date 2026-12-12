@@ -38,12 +38,12 @@ func TestPlugin(t *testing.T) {
 	status("status", "outdated", "not installed")
 
 	status("install", "installed", "installed")
-	for _, f := range []string{".claude-plugin/plugin.json", "hooks/hooks.json", "skills/epic/SKILL.md", "skills/epic/planners/wayfinder.md", "skills/epic/planners/default.md", "skills/epic/planners/superpowers.md", "skills/epic/planners/pstack.md", "skills/epic/planners/impeccable.md", "skills/conveyor/SKILL.md", "skills/conveyor-drift/SKILL.md", "skills/write-migration/SKILL.md"} {
+	for _, f := range []string{".claude-plugin/plugin.json", "hooks/hooks.json", "skills/epic/SKILL.md", "skills/epic/planners/wayfinder.md", "skills/epic/planners/default.md", "skills/epic/planners/superpowers.md", "skills/epic/planners/pstack.md", "skills/epic/planners/impeccable.md", "skills/conveyor/SKILL.md", "skills/conveyor-drift/SKILL.md", "skills/write-migration/SKILL.md", "skills/flow-player/SKILL.md", "skills/flow-player/player.html"} {
 		if _, err := os.Stat(filepath.Join(claudePlugin, f)); err != nil {
 			t.Fatal(err)
 		}
 	}
-	for _, f := range []string{"plugin.json", "hooks.json", "skills/epic/SKILL.md", "skills/conveyor/SKILL.md", "skills/conveyor-drift/SKILL.md", "skills/write-migration/SKILL.md", "agents/epic-builder.md"} {
+	for _, f := range []string{"plugin.json", "hooks.json", "skills/epic/SKILL.md", "skills/conveyor/SKILL.md", "skills/conveyor-drift/SKILL.md", "skills/write-migration/SKILL.md", "skills/flow-player/player.html", "agents/epic-builder.md"} {
 		if _, err := os.Stat(filepath.Join(agyPlugin, f)); err != nil {
 			t.Fatal(err)
 		}

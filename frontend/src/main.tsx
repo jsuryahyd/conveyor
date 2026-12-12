@@ -1,3 +1,4 @@
+import './bridge' // first: installs window.go when there is no Wails
 import React from 'react'
 import {createRoot} from 'react-dom/client'
 import {Anchor, MultiSelect, Select, TagsInput, createTheme} from '@mantine/core'

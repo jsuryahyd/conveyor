@@ -29,7 +29,6 @@ import (
 	"github.com/JayaSuryaOolio/conveyor/internal/store"
 	"github.com/JayaSuryaOolio/conveyor/internal/term"
 	"github.com/JayaSuryaOolio/conveyor/internal/workspace"
-	"github.com/wailsapp/wails/v2/pkg/runtime"
 )
 
 // pollEvery is the data_version poll interval (tech-spec §2).
@@ -55,9 +54,19 @@ func trace(name string) func() {
 	}
 }
 
+// Host is what App needs from whatever displays it: the Wails window (root app.go) or the HTTP clients
+// of `conveyor serve` (internal/serve). internal/ui imports no Wails, so the CLI can run an App headless.
+type Host struct {
+	Emit     func(event string, data ...any)
+	Raise    func()                                        // bring the window forward for a CLI intent
+	Message  func(msg string, question bool) (bool, error) // native dialog: Yes/No when question, else an error box
+	SaveFile func(title, name string) (string, error)      // path picked by the user; "" when cancelled
+	OpenFile func(title string) (string, error)            // a JSON file; "" when cancelled
+}
+
 // App is bound to the frontend. Methods return plain JSON-friendly structs.
 type App struct {
-	ctx        context.Context // Wails' context, for native dialogs
+	host       Host
 	svc        *core.Service
 	cancel     context.CancelFunc
 	dispatcher atomic.Bool   // true while this process holds the dispatcher lock
@@ -65,21 +74,19 @@ type App struct {
 	ready      chan struct{} // closed when Startup returns; see Ready
 }
 
-// NewApp returns an App; the DB is opened in Startup.
-func NewApp() *App { return &App{ready: make(chan struct{})} }
+// NewApp returns an App shown through h; the DB is opened in Startup.
+func NewApp(h Host) *App { return &App{host: h, ready: make(chan struct{})} }
 
 // Startup opens the DB under CONVEYOR_HOME (default ~/.conveyor), starts the
 // change poller and the dispatcher hook. It matches Wails' OnStartup.
 func (a *App) Startup(ctx context.Context) {
 	defer close(a.ready)
-	a.ctx = ctx
 	if err := loadShellPATH(); err != nil {
 		a.pathErr = err.Error()
 	}
 	home, err := core.Home("")
 	if err != nil {
-		runtime.LogFatalf(ctx, "conveyor home: %v", err)
-		return
+		log.Fatalf("conveyor home: %v", err)
 	}
 	audit.Install(home)
 	// A Finder-launched app's stderr goes nowhere; keep a log file in the home too.
@@ -93,16 +100,14 @@ func (a *App) Startup(ctx context.Context) {
 	}
 	db, err := core.OpenDB(home)
 	if err != nil {
-		log.Printf("open db: %v", err) // LogFatalf writes only to the Wails logger
-		runtime.LogFatalf(ctx, "open db: %v", err)
-		return
+		log.Fatalf("open db: %v", err)
 	}
 	_, _, _ = runner.AutoConfigureDefaultRunner(db)
 	a.svc = &core.Service{DB: db, Home: home, Bin: conveyorBin(), TermLive: termLive}
 	jira.Attach(a.svc)
 	a.startTerms()
 	ctx, a.cancel = context.WithCancel(ctx)
-	go pollDataVersion(ctx, core.DBPath(home), pollEvery, func() { a.onDataChange(ctx) })
+	go pollDataVersion(ctx, core.DBPath(home), pollEvery, a.onDataChange)
 	go a.startDispatcher(ctx)
 }
 
@@ -176,18 +181,21 @@ func (a *App) SaveAttachment(key, name, dataBase64 string) (string, error) {
 	return core.SaveAttachment(a.svc.Home, key, name, dataBase64)
 }
 
+// SaveClipboardImage stores the image on the system clipboard and returns its absolute path.
+func (a *App) SaveClipboardImage(key string) (string, error) {
+	return core.SaveClipboardImage(a.svc.Home, key)
+}
+
 // ShowError logs a frontend error and shows it in a native dialog
 // (the macOS webview silently drops window.alert).
 func (a *App) ShowError(msg string) {
 	log.Printf("ui error: %s", msg)
-	runtime.MessageDialog(a.ctx, runtime.MessageDialogOptions{Type: runtime.ErrorDialog, Title: "Conveyor", Message: msg})
+	a.host.Message(msg, false)
 }
 
 // Confirm asks a yes/no question in a native dialog (window.confirm always returns false in the macOS webview).
 func (a *App) Confirm(msg string) (bool, error) {
-	r, err := runtime.MessageDialog(a.ctx, runtime.MessageDialogOptions{Type: runtime.QuestionDialog, Title: "Conveyor", Message: msg,
-		Buttons: []string{"Yes", "No"}, DefaultButton: "No", CancelButton: "No"}) // darwin returns "" without explicit Buttons
-	return r == "Yes", err
+	return a.host.Message(msg, true)
 }
 
 // Version is set at build time by scripts/install.sh (-ldflags -X); "dev" for plain builds.
@@ -698,7 +706,7 @@ func (a *App) ExportState() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	path, err := runtime.SaveFileDialog(a.ctx, runtime.SaveDialogOptions{Title: "Export state", DefaultFilename: "conveyor-state.json"})
+	path, err := a.host.SaveFile("Export state", "conveyor-state.json")
 	if err != nil || path == "" {
 		return "", err
 	}
@@ -712,9 +720,7 @@ func (a *App) ExportState() (string, error) {
 // ImportState adds what is missing from a state file the user picks and returns the report lines.
 // ponytail: no repo mapping, so automations with repo placeholders import disabled; add a picker if that bites.
 func (a *App) ImportState() ([]string, error) {
-	path, err := runtime.OpenFileDialog(a.ctx, runtime.OpenDialogOptions{
-		Title: "Import state", Filters: []runtime.FileFilter{{DisplayName: "JSON", Pattern: "*.json"}},
-	})
+	path, err := a.host.OpenFile("Import state")
 	if err != nil || path == "" {
 		return nil, err
 	}

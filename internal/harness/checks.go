@@ -19,6 +19,7 @@ func Check(f *Facts) []Gap {
 		if r.Err != nil {
 			continue
 		}
+		touched := r.Dirty || r.Moved // work this run did; older commits are not its to push or PR
 		if r.Dirty {
 			add("dirty", "%s: the worktree has uncommitted changes; commit or discard them", r.Name)
 		}
@@ -29,7 +30,7 @@ func Check(f *Facts) []Gap {
 				add("no-pr", "%s: once the work is committed, push branch %s and open a PR", r.Name, r.Branch)
 			}
 		}
-		if r.Ahead > 0 {
+		if r.Ahead > 0 && touched {
 			if r.Unpushed {
 				add("unpushed", "%s: branch %s has commits not pushed to origin; push it", r.Name, r.Branch)
 			}
@@ -37,16 +38,21 @@ func Check(f *Facts) []Gap {
 				add("no-pr", "%s: branch %s is %d commit(s) ahead of %s but has no PR; open one", r.Name, r.Branch, r.Ahead, r.Default)
 			}
 		}
-		if r.NeedsChangeset {
+		if r.NeedsChangeset && touched {
 			add("changeset", "%s: code changed but no .changeset/*.md was added; add one with the repo's changeset command, or say in the summary why it needs none", r.Name)
 		}
-		if md := filepath.Join(r.Path, "CLAUDE.md"); r.HasMD && (r.Dirty || r.Ahead > 0) && !mdLoaded(md, f) {
+		if md := filepath.Join(r.Path, "CLAUDE.md"); r.HasMD && touched && !mdLoaded(md, f) {
 			add("claude-md", "%s: you changed this repo without loading its CLAUDE.md; read %s and check the work against it", r.Name, md)
 		}
 	}
 	if f.UsesErr == nil {
 		if file := UntestedEdit(f.Uses, f.CheckCmds); file != "" {
 			add("untested-edit", "you edited %s after the last test/build/lint command; run the repo's checks again and fix what fails", file)
+		}
+		if f.WantLoop && anyTouched(f.Repos) {
+			if file := UnloopedEdit(f.Uses); file != "" {
+				add("loop", "you edited %s but no subagent reviewed it afterwards; run the brief's review loop (a subagent that has not seen your reasoning reviews the diff), fix what is valid, then report again", file)
+			}
 		}
 		for _, s := range briefSkills(f.Task) {
 			if !skillUsed(s, f.Uses) {
@@ -55,6 +61,31 @@ func Check(f *Facts) []Gap {
 		}
 	}
 	return gaps
+}
+
+func anyTouched(rs []RepoFacts) bool {
+	for _, r := range rs {
+		if r.Err == nil && (r.Dirty || r.Moved) {
+			return true
+		}
+	}
+	return false
+}
+
+// UnloopedEdit returns the last code file edited with no subagent call (Agent, or Task in older Claude Code)
+// after it, or "" when none was edited or a subagent ran last.
+// ponytail: the transcript spans every run of the session and a subagent of any kind counts; it cannot judge the review.
+func UnloopedEdit(uses []transcript.ToolUse) string {
+	last := ""
+	for _, u := range uses {
+		switch {
+		case u.Name == "Agent" || u.Name == "Task":
+			last = ""
+		case (u.Name == "Edit" || u.Name == "Write" || u.Name == "MultiEdit") && codeExt[filepath.Ext(u.FilePath)]:
+			last = u.FilePath
+		}
+	}
+	return last
 }
 
 // mdLoaded: Claude Code reported the file through an InstructionsLoaded hook during this run, or the agent read it.

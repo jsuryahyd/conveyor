@@ -168,7 +168,7 @@ export function Card({c, nav, onLabel, showPR}: {c: ui.TaskCard; nav: Nav; onLab
                     <StatusMenu k={c.key} status={c.status}/>
                 </Group>
             </Group>
-            <Text size="sm" weight={500} clamp={2} title={c.title} style={{marginTop: 2}}>{c.title}</Text>
+            <Text size="sm" weight={500} clamp={2} title={c.title} style={{marginTop: 2}}>{c.status === 'needs_you' && <Badge color="orange" size="xs" mr={6}>Needs you</Badge>}{c.title}</Text>
             {(c.repos.length > 0 || c.labels.length > 0) && <Group gap={4} style={{marginTop: 'var(--mantine-spacing-xs)'}}>
                 {c.repos.map(r => <Badge key={r} variant="light" size="xs">{r}</Badge>)}
                 {c.labels.map(l => <Badge key={'l:' + l} component="button" variant="outline" color="gray" size="xs" title={'Filter by ' + l}

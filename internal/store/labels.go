@@ -66,20 +66,22 @@ const (
 	LabelApproved = "approved" // queues a "spec approved" comment (core.AddLabel)
 	LabelArchived = "archived" // prune-closed keeps the task row
 	LabelStack    = "stack"    // blockers in review stop blocking; runs restack onto their branches (harness.Restack)
+	LabelReplySTE = "reply:asd-ste100" // brief adds the ASD-STE100 rule for replies (Approach, PR text, comments)
+	LabelSTE      = "spec:asd-ste100" // brief adds the ASD-STE100 rule for spec files; seeded so the dropdown lists it
 )
 
-var ReservedLabels = []string{LabelApproved, LabelArchived, LabelStack}
+var ReservedLabels = []string{LabelApproved, LabelArchived, LabelStack, LabelReplySTE, LabelSTE}
 
 // AddLabel creates the label if new (names are case-insensitive, trimmed) and puts it on the task. Adding twice is a no-op.
-// A custom spelling of a reserved label (e.g. "Archived") is rejected.
+// A custom spelling of a reserved label (e.g. "Archived") is stored as the reserved one.
 func AddLabel(db *sql.DB, taskID int64, name string) error {
 	name = strings.TrimSpace(name)
 	if name == "" {
 		return fmt.Errorf("label name is empty")
 	}
 	for _, r := range ReservedLabels {
-		if strings.EqualFold(name, r) && name != r {
-			return fmt.Errorf("label %q is reserved; use %q", name, r)
+		if strings.EqualFold(name, r) {
+			name = r
 		}
 	}
 	return inTx(db, func(tx *sql.Tx) error {

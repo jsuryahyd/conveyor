@@ -14,13 +14,13 @@ import {fmtDuration, fmtK, listTasks, prNumbers, useData} from './util'
 
 const TermDock = lazy(() => import('./terminals'))
 
-const COLUMNS = [['backlog', 'Backlog'], ['todo', 'Todo'], ['running', 'Running'], ['needs_you', 'Needs you'], ['review', 'Review'], ['done', 'Done (7d)'], ['cancelled', 'Cancelled (7d)']]
+const COLUMNS = [['backlog', 'Backlog'], ['todo', 'Todo'], ['running', 'Running'], ['needs_you', 'Waiting on you'], ['done', 'Done (7d)'], ['cancelled', 'Cancelled (7d)'], ['archived', 'Archived']]
 const FOCUS_ORDER = ['needs_you', 'review', 'failed', 'running', 'todo']
 // Focus: what is waiting on you first (the agent spoke last, or it failed), newest message first; then the rest by newest message.
 const lastAt = (c: ui.TaskCard) => Date.parse(c.lastMsgAt || c.updatedAt)
 const waiting = (c: ui.TaskCard) => c.status === 'needs_you' || c.status === 'review' || c.status === 'failed' ? 0 : 1
 const WEEK = 7 * 24 * 3600 * 1000
-const ARCHIVE = ['done', 'cancelled'] // collapsed until opened
+const ARCHIVE = ['done', 'cancelled', 'archived'] // collapsed until opened; archived (parked) never ages out
 
 // Board sorts; `desc` is the direction a fresh pick starts in. Clicking the active sort flips it.
 const SORTS: {by: string; label: string; icon: typeof IconClock; desc: boolean; cmp: (a: ui.TaskCard, b: ui.TaskCard) => number}[] = [
@@ -69,7 +69,7 @@ export function Board({nav, q, setQ, search, link}: {nav: Nav; q: string; setQ: 
         .sort((a, b) => sort.desc ? s.cmp(b, a) : s.cmp(a, b))
     const filtered = !!needle || sel.length > 0 || selL.length > 0
     const cols = [...COLUMNS]
-    if (cards.some(c => c.status === 'failed')) cols.splice(5, 0, ['failed', 'Failed'])
+    if (cards.some(c => c.status === 'failed')) cols.splice(4, 0, ['failed', 'Failed'])
     return (<Stack gap="sm">
         <Paper withBorder radius="md" px="sm" py={6} className="find-box">
             <Group gap="sm" wrap>
@@ -124,8 +124,8 @@ export function Board({nav, q, setQ, search, link}: {nav: Nav; q: string; setQ: 
         </Paper>
         <Box style={{display: 'grid', gridTemplateColumns: cols.map(([s]) => shut(s) ? '36px' : 'minmax(180px, 1fr)').join(' '), gap: 'var(--mantine-spacing-sm)', alignItems: 'start', overflowX: 'auto'}}>
             {cols.map(([s, label]) => {
-                let list = cards.filter(c => c.status === s)
-                if (ARCHIVE.includes(s)) list = list.filter(c => Date.now() - Date.parse(c.updatedAt) < WEEK)
+                let list = cards.filter(c => c.status === s || (s === 'needs_you' && c.status === 'review')) // one column: blocked and ready-to-check
+                if (ARCHIVE.includes(s) && s !== 'archived') list = list.filter(c => Date.now() - Date.parse(c.updatedAt) < WEEK)
                 if (shut(s)) return (
                     <Clickable key={s} title={'Show ' + label}
                            style={{background: 'var(--mantine-color-default-hover)', borderRadius: 'var(--mantine-radius-md)', minHeight: 120, writingMode: 'vertical-rl', padding: '12px 0', display: 'flex', alignItems: 'center', gap: 6}} onActivate={() => toggle(s)}>

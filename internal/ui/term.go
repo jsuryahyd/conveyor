@@ -7,7 +7,6 @@ import (
 	"sync"
 
 	"github.com/JayaSuryaOolio/conveyor/internal/term"
-	"github.com/wailsapp/wails/v2/pkg/runtime"
 )
 
 // TermInfo describes one embedded terminal of a task.
@@ -41,12 +40,12 @@ func termLive(key string) bool {
 	return false
 }
 
-// startTerms wires pty output to Wails events; chunks are "<end>:<base64>".
+// startTerms wires pty output to host events; chunks are "<end>:<base64>".
 func (a *App) startTerms() {
 	term.Output = func(id string, b []byte, end int64) {
-		runtime.EventsEmit(a.ctx, "term:"+id, strconv.FormatInt(end, 10)+":"+base64.StdEncoding.EncodeToString(b))
+		a.host.Emit("term:"+id, strconv.FormatInt(end, 10)+":"+base64.StdEncoding.EncodeToString(b))
 	}
-	term.Exit = func(id string) { runtime.EventsEmit(a.ctx, "term-exit:"+id) }
+	term.Exit = func(id string) { a.host.Emit("term-exit:" + id) }
 }
 
 // TermStart opens an embedded terminal for the same cwd/command RunAction would use.

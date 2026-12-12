@@ -47,7 +47,7 @@ func (s *Service) Message(from, to, body string, after AfterMerge, wantsReply bo
 		return "", fmt.Errorf("a task cannot message itself")
 	}
 	switch t.Status {
-	case store.StatusBacklog, store.StatusCancelled:
+	case store.StatusBacklog, store.StatusCancelled, store.StatusArchived:
 		return "", fmt.Errorf("%s is %s and nothing starts it: a human moves it to todo first", t.Key, t.Status)
 	}
 	if wantsReply {

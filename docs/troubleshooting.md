@@ -153,3 +153,15 @@ conveyor task show KEY --runs --json | jq '.runs[] | {id, error}'   # error: "..
 ```
 
 **Fix.** Start `claude` once in that folder and accept the trust prompt (`cd ~/.conveyor/workspaces/KEY && claude`), then re-queue with `conveyor task move KEY todo`.
+
+## Launch fails with "Workspace not trusted" on a repo's first task
+
+Seen on CV-246C runs 1-3 (Engineering repo, added that week): three failures in a row, each with the same error, until a human wrote "trusted now. try again." `claude --bg` refuses a repo folder that Claude has never trusted, and a worktree under `~/.conveyor/workspaces/KEY/<repo>` does not inherit trust from a repo that was never opened in `claude`. Retries cannot fix it.
+
+**Confirm**
+
+```sh
+conveyor task show KEY --runs --json | jq '.runs[] | {id, error}'   # error: "workspace not trusted by Claude Code: ..."
+```
+
+**Fix.** Run `claude` once in the repo's main checkout, and in the task's worktree path from the error, and accept the trust prompt. Then re-queue with `conveyor task move KEY todo`.

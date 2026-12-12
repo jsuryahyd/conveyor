@@ -16,6 +16,7 @@ import (
 	"github.com/JayaSuryaOolio/conveyor/internal/brief"
 	"github.com/JayaSuryaOolio/conveyor/internal/core"
 	"github.com/JayaSuryaOolio/conveyor/internal/gh"
+	"github.com/JayaSuryaOolio/conveyor/internal/harness"
 	"github.com/JayaSuryaOolio/conveyor/internal/statusblock"
 	"github.com/JayaSuryaOolio/conveyor/internal/store"
 	"github.com/JayaSuryaOolio/conveyor/internal/transcript"
@@ -275,6 +276,13 @@ func ProcessStop(db *sql.DB, task store.Task, run store.Run, lastAssistantMessag
 		} // a read error is already recorded by Sum above
 	}
 	endedBefore := run.EndedAt != nil // a Stop after the run already ended is a new turn, not a rewrite of the earlier reply
+	// The baseline the next run's completion gate compares with: only a real done stop moves it, so commits from a
+	// run that asked a question or failed are still owed later, and an Approach run leaves it empty (CV-280).
+	if hasBlock && block.Status == "done" && !endedBefore && !approachRun(db, task, run) {
+		if err := harness.RecordHeads(db, task); err != nil {
+			store.RecordEvent(db, task.ID, "error", "run head: "+err.Error())
+		}
+	}
 	run.FinalMessage = &final
 	ended := time.Now().UTC().Format(time.RFC3339)
 	run.Status, run.EndedAt = "finished", &ended

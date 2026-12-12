@@ -14,6 +14,8 @@ block records a `completion_check` event. A check that cannot run (PR refresh fa
 transcript) is skipped, never failed. A first-run Approach run (`approachRun`) is not checked at
 all: nothing is owed before the human acks, so the hook never asks it to commit, push or open a PR.
 
+Scope (CV-280): the gate judges what this run did, not the whole branch. Every `status: done` stop (`ProcessStop`; not an Approach run or a later turn) stores each repo's HEAD sha as a `run_head` event, so work from a run that asked a question or failed stays owed; the gate compares the current HEAD with the newest `run_head` from before the run started (`harness.PrevHeads`; none stored counts as moved and owes the review loop). The push, PR, changeset and CLAUDE.md checks fire only for a repo that moved or is dirty. Shas are compared, so a revert commit counts as a move while a reset back to the stored sha does not. The gate only reads these events, so it cannot feed itself. Tasks whose `epic_kind:` is `research` or `prototype` skip the whole gate.
+
 Per task repo with a worktree:
 
 | Check | How | Only when |
@@ -29,6 +31,7 @@ Per run (transcript):
 | Check | How |
 |---|---|
 | Skills from the brief loaded | a `Skill` tool call per `skill:<name>` label, plus `epic` for the epic root only (a child's brief line carries its rules) (`plugin:<name>` counts) |
+| Review loop ran (first code run only, not epic roots) | a code `Edit`/`Write` with no `Agent`/`Task` subagent call after it (`harness.UnloopedEdit`); cannot judge the review itself |
 | Tests ran after the last code edit | no `Edit`/`Write` of a code file after the last Bash command containing test/build/vet/lint/tsc/check/make |
 
 Every harness change adds an attempt row (with a prediction) to `docs/harness-ledger.md`; conveyor-doctor fills in the observed result.

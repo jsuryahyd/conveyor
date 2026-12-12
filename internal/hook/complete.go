@@ -28,6 +28,10 @@ func completionGaps(db *sql.DB, task store.Task, run store.Run, p payload, prSyn
 	if err != nil {
 		return nil, err
 	}
+	kind := store.LabelValue(task, store.PrefixKind)
+	if kind == "prototype" || kind == "research" { // their kind rules say open no PR and keep no loop: nothing is owed
+		return nil, nil
+	}
 	def, err := store.RepoMap(db, func(r store.Repo) string { return r.DefaultBranch })
 	if err != nil {
 		return nil, err
@@ -40,9 +44,9 @@ func completionGaps(db *sql.DB, task store.Task, run store.Run, p payload, prSyn
 	if err != nil {
 		return nil, err
 	}
-	kind := store.LabelValue(task, store.PrefixKind)
-	f := &harness.Facts{Task: task, Default: def, RunStart: run.StartedAt, Events: events,
-		WantPR: prSynced && kind != "prototype" && kind != "research"} // their kind rules say open no PR
+	prev := harness.PrevHeads(events, run.StartedAt)
+	f := &harness.Facts{Task: task, Default: def, RunStart: run.StartedAt, Events: events, WantPR: prSynced,
+		PrevHeads: prev, WantLoop: len(prev) == 0 && !store.IsEpic(task)} // a later run is a follow-up fix: the brief skips the loop
 	for _, tr := range task.Repos {
 		if c := strings.TrimSpace(cmds[tr.RepoID]); c != "" {
 			f.CheckCmds = append(f.CheckCmds, c)

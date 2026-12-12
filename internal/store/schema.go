@@ -236,7 +236,7 @@ func Migrate(db *sql.DB) error {
 		return fmt.Errorf("migrate: %w", err)
 	}
 	// Seed reserved labels; NOCASE matching also lower-cases an older custom spelling.
-	if _, err := db.Exec(`INSERT OR IGNORE INTO labels (name) VALUES ('approved'),('archived');
+	if _, err := db.Exec(`INSERT OR IGNORE INTO labels (name) VALUES ('approved'),('archived'),('reply:asd-ste100'),('spec:asd-ste100');
 UPDATE labels SET name=lower(name) WHERE name IN ('approved','archived')`); err != nil {
 		return fmt.Errorf("seed reserved labels: %w", err)
 	}

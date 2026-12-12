@@ -1,7 +1,6 @@
 package ui
 
 import (
-	"context"
 	"database/sql"
 	"log"
 	"os"
@@ -9,7 +8,6 @@ import (
 
 	"github.com/JayaSuryaOolio/conveyor/internal/core"
 	"github.com/JayaSuryaOolio/conveyor/internal/store"
-	"github.com/wailsapp/wails/v2/pkg/runtime"
 )
 
 // consumeIntents hands each fresh CLI intent to emit once and drops stale ones unread
@@ -26,13 +24,12 @@ func consumeIntents(db *sql.DB, now time.Time, emit func(store.Intent)) {
 }
 
 // onDataChange runs inside pollDataVersion: deliver intents first, then tell the frontend to refetch.
-func (a *App) onDataChange(ctx context.Context) {
+func (a *App) onDataChange() {
 	consumeIntents(a.svc.DB, time.Now(), func(i store.Intent) {
-		runtime.WindowUnminimise(ctx)
-		runtime.WindowShow(ctx)
-		runtime.EventsEmit(ctx, "ui:intent", i)
+		a.host.Raise()
+		a.host.Emit("ui:intent", i)
 	})
-	runtime.EventsEmit(ctx, "db:changed")
+	a.host.Emit("db:changed")
 }
 
 // SetView records the current view in <home>/ui-state.json for `conveyor ui current` and the `@` token.

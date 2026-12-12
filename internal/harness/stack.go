@@ -123,8 +123,12 @@ func rebuild(db *sql.DB, wt string, tr store.TaskRepo, open, all []string) (move
 	if rebasing(wt) {
 		return false, errors.New("a rebase, merge or cherry-pick is in progress; finish or abort it")
 	}
-	if out, err := workspace.Git(wt, "status", "--porcelain", "--untracked-files=no"); err != nil || out != "" {
-		return false, errors.New("the worktree has uncommitted changes; commit or discard them")
+	out, err := workspace.Git(wt, "status", "--porcelain", "--untracked-files=no")
+	if err != nil {
+		return false, err
+	}
+	if out != "" {
+		return false, dirtyError(out)
 	}
 	repo, err := store.GetRepoByName(db, tr.RepoName)
 	if err != nil {
@@ -152,7 +156,7 @@ func rebuild(db *sql.DB, wt string, tr store.TaskRepo, open, all []string) (move
 		}
 	}
 	notList := append([]string{"--not"}, exclude...)
-	out, err := workspace.Git(wt, append([]string{"rev-list", "--topo-order", "--reverse", "--no-merges", "HEAD"}, notList...)...)
+	out, err = workspace.Git(wt, append([]string{"rev-list", "--topo-order", "--reverse", "--no-merges", "HEAD"}, notList...)...)
 	if err != nil {
 		return false, err
 	}
@@ -205,4 +209,27 @@ func rebasing(wt string) bool {
 		}
 	}
 	return false
+}
+
+// lockfileCmd maps a regenerated lockfile to the command that writes it back.
+var lockfileCmd = map[string]string{"bun.lock": "bun install", "bun.lockb": "bun install", "package-lock.json": "npm install", "pnpm-lock.yaml": "pnpm install", "yarn.lock": "yarn install"}
+
+// dirtyError names the dirty files (first 5) and, for regenerated lockfiles, offers to discard and regenerate them.
+func dirtyError(porcelain string) error {
+	lines := strings.Split(porcelain, "\n")
+	var cmds []string
+	for _, l := range lines {
+		_, path, _ := strings.Cut(strings.TrimSpace(l), " ")
+		if c, ok := lockfileCmd[filepath.Base(strings.TrimSpace(path))]; ok && !slices.Contains(cmds, c) {
+			cmds = append(cmds, c)
+		}
+	}
+	if len(lines) > 5 {
+		lines = append(lines[:5], fmt.Sprintf("... and %d more", len(lines)-5))
+	}
+	msg := fmt.Sprintf("the worktree has uncommitted changes (%s); commit or discard them", strings.Join(lines, "; "))
+	if len(cmds) > 0 {
+		msg += fmt.Sprintf(". Lockfiles are regenerated: reply yes and the agent can discard them (git checkout -- <file>), restack, then run `%s` to bring them back; or do it yourself and move the task to todo", strings.Join(cmds, "`, `"))
+	}
+	return errors.New(msg)
 }

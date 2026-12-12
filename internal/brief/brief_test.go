@@ -150,9 +150,11 @@ func TestSettingsShapeBrief(t *testing.T) {
 	if got, _ = Build(db, tk); !strings.Contains(got, "Browser test: ") || !strings.Contains(got, "~/work/scripts") {
 		t.Fatalf("browser rule missing:\n%s", got)
 	}
-	tk.Labels = []string{"reply:asd-ste100"}
-	if got, _ = Build(db, tk); !strings.Contains(got, "ASD-STE100: ") {
-		t.Fatalf("ASD-STE100 rule missing:\n%s", got)
+	for label, want := range map[string]string{"reply:asd-ste100": "ASD-STE100: write the Approach", "spec:asd-ste100": "ASD-STE100 specs: "} {
+		tk.Labels = []string{label}
+		if got, _ = Build(db, tk); !strings.Contains(got, want) || strings.Count(got, "ASD-STE100 Simplified") != 1 {
+			t.Fatalf("%s rule missing:\n%s", label, got)
+		}
 	}
 	tk.Labels = []string{"other"}
 	if got, _ = Build(db, tk); strings.Contains(got, "Browser test: ") || strings.Contains(got, "ASD-STE100") {
@@ -295,12 +297,10 @@ func TestApproachRule(t *testing.T) {
 	if !has(mk("add a thing")) {
 		t.Error("first run of a plain task needs the Approach rule")
 	}
-	if got, _ := Build(db, mk("draw it")); !strings.Contains(got, "approach.html") || !strings.Contains(got, "![approach](") || !strings.Contains(got, "approach.svg") {
-		t.Error("the Approach leads with an interactive HTML diagram (SVG fallback) embedded in the reply (AC6)")
-	} else if !strings.Contains(got, "click") || !strings.Contains(got, "no external") {
-		t.Error("the HTML rule asks for click-to-highlight and no external loads")
-	} else if strings.Contains(got, "with Bash") {
-		t.Error("agents can Write in the workspace dir now; no Bash workaround")
+	if got, _ := Build(db, mk("draw it")); !strings.Contains(got, "approach.html") || !strings.Contains(got, "![approach](") || !strings.Contains(got, "`flow-player` skill") {
+		t.Error("the Approach always leads with the flow-player diagram embedded in the reply")
+	} else if strings.Contains(got, "approach.svg") || strings.Contains(strings.ToLower(got), "html file") || strings.Contains(got, "with Bash") {
+		t.Error("no hand-built diagram, SVG fallback or Bash workaround in the rule")
 	}
 	if has(mk("add a thing", "approach_discussed")) {
 		t.Error("approach_discussed tasks skip the Approach")

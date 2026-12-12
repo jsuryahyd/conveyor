@@ -127,11 +127,11 @@ func rulesForTask(db *sql.DB, task store.Task, extra bool) string {
 }
 
 // loopRule asks a run to loop with subagents before it reports done (docs/loop-engineering.md).
-// The run decides whether its stage calls for it; nothing enforces it yet.
+// The Stop gate only checks that a subagent ran after the last code edit of a first code run (harness.UnloopedEdit).
 const loopRule = "- Loop before `status: done`: when this run wrote code, have a subagent that has not seen your reasoning review the diff against this brief and the repo's conventions (the repo's reviewer or architect agent if it has one, else a general one), and have one exercise the change when it has behaviour to run. Fix what is valid; at most two rounds. No loop when the run only addresses PR review comments or makes a small fix to a nearly done task. Put what the loop found in your summary.\n"
 
 // approachRule is added to a task's first-run brief unless its approach was discussed or is stated.
-const approachRule = "- First run: before changing any code, reply with an Approach and no status block; the task then waits in needs_you. Lead with a diagram, the human reads pictures faster than text: write ONE self-contained HTML file to `approach.html` next to BRIEF.md (inline JS and CSS, no external loads: no CDN, fonts, images or fetch; it runs in a sandboxed iframe with the network blocked) and start the Approach with `![approach](<its absolute path>)`. Build it from cards joined by arrows, with short text boxes; arrow grammar: a database write is a thick solid arrow with a filled head labelled `WRITE`, a database read a thin dotted arrow with an open head labelled `READ`, any other call or send a plain solid arrow, a failure a red dashed arrow; label every arrow with the verb or action it carries (`INSERT outbox row`, `publish event`), and draw no arrow legend, the labels say it; a click on a card highlights its predecessors and successors and dims the rest. Layout: draw ONE inline SVG overlay for every arrow, computed from the cards' bounding boxes and redrawn on resize, so an arrow never wraps or detaches when a card wraps (no text arrows like `→` between flex items); if you keep a legend, it is only the new-vs-reused colour key, in the top-right corner beside the title; colours come from CSS variables with a `@media (prefers-color-scheme: dark)` override so the diagram follows the device theme (the iframe cannot see the app's theme); lane and card headings say the point at a glance (a verb phrase such as `What we change` or `Why it fails`, not a bare `Fix`), so the reader need not read the text below the frame. If you cannot, write a self-contained SVG (inline styles, no scripts or external refs) to `approach.svg` instead and embed that. Draw the change, not a generic box chart: the layers or modules it touches as lanes, the request or data flow through them as numbered arrows, new parts in one colour and reused ones (with paths) in another, and the open decisions as callouts on the spot they affect. Text after it only for what the picture cannot say: new names, open decisions, risks, in a few short lines. Change nothing until the human acks; then record the approach as `decision:` lines and build it.\n"
+const approachRule = "- First run: before changing any code, reply with an Approach and no status block; the task then waits in needs_you. Lead with a diagram, the human reads pictures faster than text: load the `flow-player` skill, copy its `player.html` to `approach.html` next to BRIEF.md, fill only its `FLOW` object, and start the Approach with `![approach](<its absolute path>)`. Always use it, also when the picture has no order in time (put every arrow on step 1). Draw the change, not a generic box chart: the layers or modules it touches as lanes, the request or data flow through them as numbered arrows, new parts in one colour and reused ones (with paths) in another, and the open decisions as `ask` callouts on the card they affect. Text after it only for what the picture cannot say: new names, open decisions, risks, in a few short lines. Change nothing until the human acks; then record the approach as `decision:` lines and build it.\n"
 
 // firstRun: the brief is for, or is re-rendered during, the task's first run. The dispatcher renders
 // before it creates the run row, but the task page (core.Actions) renders again while that run is live,
@@ -407,8 +407,11 @@ func labelLines(b *strings.Builder, db *sql.DB, task store.Task) error {
 	if slices.Contains(task.Labels, "test:browser") {
 		b.WriteString(browserRule)
 	}
-	if slices.Contains(task.Labels, "reply:asd-ste100") {
-		b.WriteString(steRule)
+	if slices.Contains(task.Labels, store.LabelReplySTE) {
+		b.WriteString("ASD-STE100: write the Approach, PR title and description, PR comments and your replies in " + steStyle)
+	}
+	if slices.Contains(task.Labels, store.LabelSTE) {
+		b.WriteString("ASD-STE100 specs: write every spec file you produce in " + steStyle)
 	}
 	if harness.Stacked(task) {
 		bases, err := harness.StackBases(db, task)
@@ -439,8 +442,8 @@ const browserRule = "Browser test: test your change in a browser each iteration.
 	"Use the human's credentials only if given; never use the support user login (Microsoft AD), and open an incognito or guest window rather than the human's logged-in profile. " +
 	"Save a flow worth repeating to ~/work/scripts.\n"
 
-// steRule is the reply:asd-ste100 instruction: write for the human in ASD-STE100 Simplified Technical English.
-const steRule = "ASD-STE100: write the Approach, specs, PR title and description, and PR comments in ASD-STE100 Simplified Technical English " +
+// steStyle ends the reply:asd-ste100 and spec:asd-ste100 rules: write for the human in ASD-STE100 Simplified Technical English.
+const steStyle = "ASD-STE100 Simplified Technical English " +
 	"(approved words in their one approved meaning, sentences of at most 20 words in procedures and 25 in descriptions, one instruction per sentence, " +
 	"active voice, no -ing forms or phrasal verbs). Code, identifiers and quoted output stay as they are. " +
 	"The review step of every playbook also checks that text against ASD-STE100 and rewrites what fails.\n"

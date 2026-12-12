@@ -1,0 +1,239 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Flow</title>
+<style>
+:root {
+  --bg: #fbfaf7; --ink: #1d1c1a; --mute: #6b6861; --line: #8a867d; --card: #ffffff; --edge: #d9d5cc;
+  --new: #0b7a5c; --new-bg: #e6f4ef; --chg: #9a5b00; --chg-bg: #fbefd9; --act: #c2410c; --fail: #c81e1e;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #17171a; --ink: #ecebe7; --mute: #a09d95; --line: #8d8a83; --card: #222226; --edge: #3a3a40;
+    --new: #4fd1a5; --new-bg: #16302a; --chg: #f0b45a; --chg-bg: #35290f; --act: #fb923c; --fail: #f87171;
+  }
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; background: var(--bg); color: var(--ink); font: 12px/1.35 system-ui, -apple-system, "Segoe UI", sans-serif; }
+body { padding: 10px 12px 8px; }
+header { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; margin-bottom: 8px; }
+h1 { font-size: 14px; margin: 0; font-weight: 650; }
+.key { display: flex; gap: 10px; color: var(--mute); font-size: 11px; white-space: nowrap; }
+.key i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 4px; vertical-align: -1px; border: 1.5px solid var(--edge); background: var(--card); }
+.key .new { border-color: var(--new); background: var(--new-bg); }
+.key .chg { border-color: var(--chg); background: var(--chg-bg); }
+#stage { position: relative; display: grid; column-gap: 118px; row-gap: 34px; }
+#stage h2 { grid-row: 1; margin: 0 0 -24px; font-size: 11px; font-weight: 650; letter-spacing: .04em; text-transform: uppercase; color: var(--mute); }
+.card { position: relative; z-index: 1; background: var(--card); border: 1.5px solid var(--edge); border-radius: 6px; padding: 6px 8px; cursor: pointer; transition: opacity .25s, box-shadow .25s; text-align: left; font: inherit; color: inherit; }
+.card.new { border-color: var(--new); background: var(--new-bg); }
+.card.chg { border-color: var(--chg); background: var(--chg-bg); }
+.card b { display: block; font-size: 11.5px; overflow-wrap: anywhere; }
+.card b.path { font-family: ui-monospace, Menlo, monospace; font-size: 10.5px; }
+.card span { color: var(--mute); display: block; }
+.card em { display: block; margin-top: 3px; font-style: normal; font-weight: 600; color: var(--act); }
+.card.dim { opacity: .28; }
+.card.hot { box-shadow: 0 0 0 2.5px var(--act); }
+.card:focus-visible { outline: 2px solid var(--act); outline-offset: 2px; }
+svg#wires { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; overflow: visible; }
+.w line { stroke: var(--line); stroke-width: 1.4; fill: none; }
+.w .head { fill: var(--line); stroke: var(--line); stroke-width: 1.4; stroke-linejoin: round; }
+.w.write line { stroke-width: 3; }
+.w.read line { stroke-width: 1; stroke-dasharray: 1.5 3.5; stroke-linecap: round; }
+.w.read .head { fill: none; }
+.w.fail line { stroke: var(--fail); stroke-dasharray: 6 4; }
+.w.fail .head { fill: var(--fail); stroke: var(--fail); }
+.w text { font: 10.5px system-ui, sans-serif; fill: var(--ink); paint-order: stroke; stroke: var(--bg); stroke-width: 4px; stroke-linejoin: round; }
+.w circle { fill: var(--bg); stroke: var(--line); stroke-width: 1.2; }
+.w .n { font-weight: 700; font-size: 9.5px; stroke: none; text-anchor: middle; }
+.w { transition: opacity .25s; }
+.w.dim { opacity: .14; }
+.w.hot line { stroke: var(--act); }
+.w.hot.call line { stroke-width: 2.4; }
+.w.hot.write line { stroke-width: 3.6; }
+.w.hot.read line { stroke-width: 1.6; }
+.w.hot .head { fill: var(--act); stroke: var(--act); }
+.w.hot.read .head { fill: none; }
+.w.hot.fail line, .w.hot.fail .head { stroke: var(--fail); }
+.w.hot.fail .head, .w.hot.fail circle { fill: var(--fail); }
+.w.hot.fail circle { stroke: var(--fail); }
+.w.hot circle { stroke: var(--act); fill: var(--act); }
+.w.hot .n { fill: var(--bg); }
+.w.hot.run.call line { stroke-dasharray: 7 5; animation: flow .6s linear infinite; }
+@keyframes flow { to { stroke-dashoffset: -12; } }
+@media (prefers-reduced-motion: reduce) { .w.hot.run.call line { animation: none; stroke-dasharray: none; } .card, .w { transition: none; } }
+#bar { display: flex; align-items: center; gap: 6px; margin-top: 12px; padding: 6px 8px; border: 1.5px solid var(--edge); border-radius: 8px; background: var(--card); }
+#bar button { font: 600 11.5px system-ui, sans-serif; color: var(--ink); background: transparent; border: 1.5px solid var(--edge); border-radius: 5px; padding: 3px 9px; cursor: pointer; min-width: 30px; }
+#bar button:hover { border-color: var(--act); }
+#bar button#play { background: var(--act); border-color: var(--act); color: var(--bg); min-width: 62px; }
+#bar button:disabled { opacity: .35; cursor: default; }
+#dots { display: flex; gap: 4px; margin: 0 4px; }
+#dots button { min-width: 0; width: 18px; height: 18px; padding: 0; border-radius: 50%; font-size: 9.5px; }
+#dots button.on { background: var(--act); border-color: var(--act); color: var(--bg); }
+#say { flex: 1; min-width: 0; margin: 0; }
+#say b { color: var(--act); }
+</style>
+</head>
+<body>
+<header>
+  <h1 id="title"></h1>
+  <div class="key"><span><i class="new"></i>new</span><span><i class="chg"></i>changed</span><span><i></i>reused</span></div>
+</header>
+<div id="stage"><svg id="wires" aria-hidden="true"></svg></div>
+<div id="bar">
+  <button id="play" type="button">▶ Play</button>
+  <button id="back" type="button" aria-label="Step back">‹</button>
+  <button id="step" type="button">Step ›</button>
+  <button id="all" type="button" title="Show the whole flow">All</button>
+  <div id="dots"></div>
+  <p id="say" aria-live="polite"></p>
+</div>
+<script>
+// EDIT ONLY FLOW. Everything below it is the fixed player (see SKILL.md).
+const FLOW = {
+  title: 'How an order is paid',
+  lanes: ['What the customer does', 'What the API does', 'Where it is stored'], // 2 to 4 lanes, left to right
+  cards: [
+    // kind: 'new' | 'chg' | omit for reused. Give path (a file, monospace) or title. ask: an open decision, shown on the card.
+    {id: 'pay', lane: 0, row: 0, title: 'Customer taps Pay', text: 'Sends the cart and a card token.'},
+    {id: 'api', lane: 1, row: 0, kind: 'chg', path: 'services/orders/pay.go', text: 'Checks the cart, then charges the card.', ask: 'D1: retry a declined card once?'},
+    {id: 'bank', lane: 1, row: 1, title: 'Payment provider', text: 'Charges the card.'},
+    {id: 'db', lane: 2, row: 0, title: 'orders table', text: 'One row per order.'},
+    {id: 'outbox', lane: 2, row: 1, kind: 'new', title: 'outbox table', text: 'One row per event to publish.'},
+  ],
+  // kind: 'write' (database write) | 'read' (database read) | 'fail' (failure) | omit for any other call or send.
+  // step: which step shows the arrow; arrows may share a step. label: the verb or action it carries.
+  arrows: [
+    {from: 'pay', to: 'api', step: 1, label: 'POST /pay'},
+    {from: 'api', to: 'db', step: 2, kind: 'read', label: 'READ order'},
+    {from: 'api', to: 'bank', step: 3, label: 'charge card'},
+    {from: 'bank', to: 'api', step: 4, kind: 'fail', label: 'card declined'},
+    {from: 'api', to: 'db', step: 5, kind: 'write', label: 'WRITE status paid'},
+    {from: 'api', to: 'outbox', step: 5, kind: 'write', label: 'INSERT outbox row'},
+  ],
+  // One sentence per step, in order. steps[0] narrates the arrows with step: 1.
+  // A step may instead be {say, cards, arrows} when the picture itself changes at that step (a replay, see SKILL.md):
+  //   {say: 'Review round 2 finds one bug.', cards: {review: {text: 'Round 2: 1 comment'}}, arrows: [{from: 'review', to: 'run', label: 'fix 1 comment'}]}
+  // cards: fields to replace on a card from this step on. arrows: drawn during this step only.
+  steps: [
+    'The customer sends the cart and a card token.',
+    'The API loads the order to check its total.',
+    'The API asks the payment provider to charge the card.',
+    'If the card is declined, the provider says so and the order stays unpaid.',
+    'On success the API marks the order paid and queues the event, in one transaction.',
+  ],
+};
+
+const $ = id => document.getElementById(id), NS = 'http://www.w3.org/2000/svg';
+const stage = $('stage'), wires = $('wires'), el = {};
+const svg = (tag, attrs, parent) => { const n = document.createElementNS(NS, tag); for (const k in attrs) n.setAttribute(k, attrs[k]); parent.appendChild(n); return n; };
+// A step is a sentence or {say, cards, arrows}. An arrow listed in a step (only: true) is drawn during that step alone.
+const STEPS = FLOW.steps.map(s => typeof s === 'string' ? {say: s} : s), N = STEPS.length;
+const ARROWS = (FLOW.arrows || []).concat(STEPS.flatMap((s, i) => (s.arrows || []).map(a => ({...a, step: i + 1, only: true}))));
+const CHANGES = STEPS.some(s => s.cards || s.arrows); // the picture differs by step, so each step redraws
+const samePair = (a, b) => a.from === b.from && a.to === b.to;
+let step = 0, pick = null, timer = 0, vis = [];
+
+$('title').textContent = document.title = FLOW.title;
+stage.style.gridTemplateColumns = `repeat(${FLOW.lanes.length}, minmax(0, 1fr))`;
+const known = id => FLOW.cards.some(c => c.id === id);
+const bad = STEPS.flatMap((s, i) => Object.keys(s.cards || {}).filter(id => !known(id)).map(id => `step ${i + 1} changes unknown card "${id}"`).concat(s.say ? [] : `step ${i + 1} needs a say sentence`)).concat(ARROWS.flatMap(a => [a.from, a.to].filter(id => !known(id)).map(id => `arrow names unknown card "${id}"`)
+  .concat(a.step >= 1 && a.step <= N ? [] : `arrow ${a.from} to ${a.to} needs a step from 1 to ${N}`)));
+if (bad.length) { $('title').textContent = 'FLOW error: ' + bad[0]; throw new Error(bad.join('; ')); }
+
+FLOW.lanes.forEach((t, i) => { const h = document.createElement('h2'); h.textContent = t; h.style.gridColumn = i + 1; stage.appendChild(h); });
+for (const c of FLOW.cards) {
+  const b = document.createElement('button');
+  b.type = 'button'; b.className = 'card';
+  b.style.gridColumn = c.lane + 1; b.style.gridRow = c.row + 2;
+  b.onclick = () => { stop(); pick = pick === c.id ? null : c.id; paint(); };
+  stage.appendChild(b); el[c.id] = b;
+}
+for (let i = 1; i <= N; i++) { const d = document.createElement('button'); d.type = 'button'; d.textContent = i; d.setAttribute('aria-label', 'Go to step ' + i); d.onclick = () => { stop(); go(i); }; $('dots').appendChild(d); }
+
+const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+// The card as it stands at the current step: its own fields, then each step's changes up to this one.
+function fill(c) {
+  const b = el[c.id], v = Object.assign({}, c, ...STEPS.slice(0, step).map(s => (s.cards || {})[c.id]));
+  b.classList.remove('new', 'chg'); if (v.kind) b.classList.add(v.kind);
+  b.replaceChildren();
+  for (const [tag, text, cls] of [['b', v.path || v.title, v.path ? 'path' : ''], ['span', v.text], ['em', v.ask]]) {
+    if (!text) continue;
+    const n = document.createElement(tag); n.textContent = text; n.className = cls || ''; b.appendChild(n);
+  }
+}
+function draw() {
+  FLOW.cards.forEach(fill);
+  // A step's own arrows show during that step. With no step chosen, one unlabelled arrow per pair of cards shows where they go.
+  vis = ARROWS.filter((a, i) => !a.only || (step ? a.step === step : ARROWS.findIndex(b => b.only && samePair(a, b)) === i));
+  const o = stage.getBoundingClientRect();
+  // Measure every card before any arrow exists: a measure between making an arrow and paint() would start its fade from the wrong state.
+  const boxes = {}, box = id => boxes[id];
+  for (const id in el) { const r = el[id].getBoundingClientRect(); boxes[id] = {l: r.left - o.left, r: r.right - o.left, t: r.top - o.top, b: r.bottom - o.top, cx: r.left - o.left + r.width / 2, cy: r.top - o.top + r.height / 2}; }
+  wires.replaceChildren();
+  ARROWS.forEach((a, i) => {
+    if (!vis.includes(a)) return;
+    const s = box(a.from), t = box(a.to), col = FLOW.cards.find(c => c.id === a.from).lane === FLOW.cards.find(c => c.id === a.to).lane;
+    // Arrows between the same two cards run side by side: sh moves each off the centre line.
+    const same = vis.filter(b => (b.from === a.from && b.to === a.to) || (b.from === a.to && b.to === a.from)), k = same.indexOf(a), sh = (k - (same.length - 1) / 2) * 24;
+    let x1, y1, x2, y2;
+    if (col) { const down = t.cy > s.cy; x1 = x2 = clamp(s.cx, t.l + 14, t.r - 14) + sh; y1 = down ? s.b : s.t; y2 = down ? t.t : t.b; }
+    else { const right = t.cx > s.cx; x1 = right ? s.r : s.l; x2 = right ? t.l : t.r; y1 = clamp(t.cy, s.t + 12, s.b - 12) + sh; y2 = clamp(s.cy, t.t + 12, t.b - 12) + sh; }
+    const ang = Math.atan2(y2 - y1, x2 - x1), h = 7, p = d => [x2 - h * Math.cos(ang + d), y2 - h * Math.sin(ang + d)].map(v => v.toFixed(1));
+    const kind = a.only && !step ? 'call' : a.kind || 'call'; // with no step chosen a step's arrow only shows the route, not its kind
+    const g = svg('g', {class: 'w ' + kind, 'data-i': i}, wires);
+    svg('line', {x1, y1, x2: x2 - 3 * Math.cos(ang), y2: y2 - 3 * Math.sin(ang)}, g);
+    svg('path', {class: 'head', d: `M${p(.42)} L${x2.toFixed(1)},${y2.toFixed(1)} L${p(-.42)}` + (kind === 'read' ? '' : ' Z')}, g);
+    const mx = (x1 + x2) / 2, my = (y1 + y2) / 2;
+    if (a.only && !step) return;
+    svg('circle', {cx: mx, cy: my, r: 7.5}, g);
+    svg('text', {class: 'n', x: mx, y: my + 3.3}, g).textContent = a.step;
+    svg('text', col ? {x: mx + (sh < 0 ? -12 : 12), y: my + 3.5, 'text-anchor': sh < 0 ? 'end' : 'start'} : {x: mx, y: my + (sh > 0 ? 19 : -11), 'text-anchor': 'middle'}, g).textContent = a.label;
+  });
+  paint();
+}
+
+function paint() {
+  const near = new Set(), hotCards = new Set();
+  if (pick) { near.add(pick); vis.forEach(a => { if (a.from === pick) near.add(a.to); if (a.to === pick) near.add(a.from); }); }
+  if (!pick) STEPS.slice(0, step).forEach((s, i) => { for (const id in s.cards || {}) { near.add(id); if (i === step - 1) hotCards.add(id); } });
+  ARROWS.forEach((a, i) => {
+    const g = wires.querySelector(`[data-i="${i}"]`);
+    const hot = pick ? vis.includes(a) && (a.from === pick || a.to === pick) : step > 0 && a.step === step;
+    const dim = pick ? !hot : step > 0 && a.step > step;
+    if (g) { g.classList.toggle('hot', hot); g.classList.toggle('run', hot && !pick); g.classList.toggle('dim', dim); }
+    if (hot && !pick) { hotCards.add(a.from); hotCards.add(a.to); }
+    if (!pick && step > 0 && a.step <= step) { near.add(a.from); near.add(a.to); }
+  });
+  for (const c of FLOW.cards) {
+    el[c.id].classList.toggle('dim', (pick || step > 0) && !near.has(c.id));
+    el[c.id].classList.toggle('hot', pick ? c.id === pick : hotCards.has(c.id));
+    el[c.id].setAttribute('aria-pressed', c.id === pick);
+  }
+  [...$('dots').children].forEach((d, i) => { const on = !pick && i + 1 === step; d.classList.toggle('on', on); on ? d.setAttribute('aria-current', 'step') : d.removeAttribute('aria-current'); });
+  // Write the narration only when it changes: a resize redraw must not make a screen reader say it again.
+  const text = pick ? 'Neighbours of the card you selected. Click it again to clear.' : step ? STEPS[step - 1].say : 'The whole flow. Press Play, or Step to go through it in order.';
+  const say = $('say'), key = (pick ? '' : step) + text;
+  if (say.dataset.key !== key) { say.dataset.key = key; say.replaceChildren(); if (step && !pick) { const b = document.createElement('b'); b.textContent = `${step}/${N} `; say.append(b); } say.append(text); }
+  $('play').textContent = timer ? '❚❚ Pause' : step === N ? '↻ Replay' : '▶ Play';
+  $('back').disabled = step <= 1; $('step').disabled = step >= N;
+}
+function go(n) { pick = null; step = clamp(n, 0, N); if (step === N) stop(); CHANGES ? draw() : paint(); }
+function stop() { clearInterval(timer); timer = 0; }
+function play() { if (timer) { stop(); return paint(); } go(step >= N ? 1 : step + 1); if (step < N) timer = setInterval(() => go(step + 1), 2600); paint(); }
+$('play').onclick = play;
+$('step').onclick = () => { stop(); go(step + 1); };
+$('back').onclick = () => { stop(); go(step - 1); };
+$('all').onclick = () => { stop(); go(0); };
+document.addEventListener('keydown', e => {
+  if (e.altKey || e.metaKey || e.ctrlKey || e.shiftKey) return;
+  if (e.key === 'ArrowRight') { stop(); go(step + 1); } else if (e.key === 'ArrowLeft') { if (step > 1) { stop(); go(step - 1); } }
+  else if (e.key === 'Escape') { stop(); go(0); } else return;
+  e.preventDefault();
+});
+new ResizeObserver(draw).observe(stage);
+draw();
+</script>
+</body>
+</html>

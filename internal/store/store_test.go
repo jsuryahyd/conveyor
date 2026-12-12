@@ -64,6 +64,10 @@ func TestTransitionTable(t *testing.T) {
 		{StatusDone, StatusTodo, []Actor{H, S}},
 		{StatusCancelled, StatusBacklog, []Actor{H}},
 		{StatusCancelled, StatusTodo, []Actor{H}},
+		{StatusBacklog, StatusArchived, []Actor{H}},
+		{StatusFailed, StatusArchived, []Actor{H}},
+		{StatusArchived, StatusBacklog, []Actor{H}},
+		{StatusArchived, StatusTodo, []Actor{H}},
 	}
 	for _, v := range valid {
 		for _, a := range []Actor{H, S} {
@@ -78,7 +82,7 @@ func TestTransitionTable(t *testing.T) {
 	}
 	// cancel: human only, from any non-terminal status
 	for _, from := range AllStatuses {
-		terminal := from == StatusDone || from == StatusCancelled
+		terminal := from == StatusDone || from == StatusCancelled || from == StatusArchived
 		if got := ValidateTransition(from, StatusCancelled, H) == nil; got == terminal {
 			t.Errorf("cancel from %s by human: allowed=%v", from, got)
 		}

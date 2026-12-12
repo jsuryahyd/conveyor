@@ -3,6 +3,8 @@
 package harness
 
 import (
+	"database/sql"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -26,8 +28,10 @@ type RepoFacts struct {
 	Name, Branch, Default, Path string
 	HasPR, HasMD, HasChangeset  bool // PR recorded; CLAUDE.md exists; .changeset/config.json exists
 	Dirty, Unpushed             bool
-	NeedsChangeset              bool // the branch changes code but adds no .changeset/*.md
-	Ahead                       int  // commits ahead of origin/<default>
+	NeedsChangeset              bool   // the branch changes code but adds no .changeset/*.md
+	Ahead                       int    // commits ahead of origin/<default>
+	Head                        string // HEAD sha now
+	Moved                       bool   // HEAD differs from the head the previous run ended on (or none was stored)
 	Err                         error
 }
 
@@ -42,6 +46,8 @@ type Facts struct {
 	UsesErr   error                // set when the transcript could not be read: transcript checks are skipped
 	CheckCmds []string             // the task repos' check_command values; none means the keyword fallback
 	WantPR    bool                 // false when the PR refresh failed or the task kind opens no PR
+	WantLoop  bool                 // the brief's review loop is owed (a first code run); see UnloopedEdit
+	PrevHeads map[string]string    // repo name to the sha the previous run ended on; nil before any run ended
 	Repos     []RepoFacts
 	Collected time.Time
 	Collect   Collector // nil means GitCollector
@@ -104,9 +110,51 @@ func GitCollector(f *Facts) {
 			r.HasChangeset = fileExists(filepath.Join(wt, ".changeset", "config.json"))
 			r.NeedsChangeset = r.HasChangeset && needsChangeset(wt, "origin/"+def)
 		}
+		r.Head, _ = workspace.Git(wt, "rev-parse", "HEAD")
+		r.Moved = r.Head == "" || f.PrevHeads[tr.RepoName] != r.Head // compares shas, so a revert or reset to the old sha is "not moved"
 		r.HasMD = fileExists(filepath.Join(wt, "CLAUDE.md"))
 		f.Repos = append(f.Repos, r)
 	}
+}
+
+// Heads is each task repo's current HEAD sha, by repo name; repos without a readable worktree are left out.
+func Heads(t store.Task) map[string]string {
+	out := map[string]string{}
+	for _, tr := range t.Repos {
+		if tr.WorktreePath == nil {
+			continue
+		}
+		if h, err := workspace.Git(*tr.WorktreePath, "rev-parse", "HEAD"); err == nil && h != "" {
+			out[tr.RepoName] = h
+		}
+	}
+	return out
+}
+
+// RecordHeads stores the heads at a run's end as a run_head event. The gate only reads these (never writes),
+// so a run is compared against the run before it and the check cannot feed itself.
+func RecordHeads(db *sql.DB, t store.Task) error {
+	h := Heads(t)
+	if len(h) == 0 {
+		return nil
+	}
+	b, _ := json.Marshal(h)
+	return store.RecordEvent(db, t.ID, "run_head", string(b))
+}
+
+// PrevHeads is the newest run_head event stored before runStart, or nil.
+func PrevHeads(events []store.Event, runStart string) map[string]string {
+	var best store.Event
+	for _, e := range events {
+		if e.Kind == "run_head" && e.CreatedAt <= runStart && e.CreatedAt >= best.CreatedAt {
+			best = e
+		}
+	}
+	var out map[string]string
+	if best.Detail == "" || json.Unmarshal([]byte(best.Detail), &out) != nil {
+		return nil
+	}
+	return out
 }
 
 func fileExists(p string) bool { _, err := os.Stat(p); return err == nil }

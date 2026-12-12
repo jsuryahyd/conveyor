@@ -14,10 +14,11 @@ const (
 	StatusDone      Status = "done"
 	StatusFailed    Status = "failed"
 	StatusCancelled Status = "cancelled"
+	StatusArchived  Status = "archived" // parked: out of the backlog, kept, never run or pruned
 )
 
 // AllStatuses lists every status in board order.
-var AllStatuses = []Status{StatusBacklog, StatusTodo, StatusRunning, StatusNeedsYou, StatusReview, StatusDone, StatusFailed, StatusCancelled}
+var AllStatuses = []Status{StatusBacklog, StatusTodo, StatusRunning, StatusNeedsYou, StatusReview, StatusDone, StatusFailed, StatusCancelled, StatusArchived}
 
 // Valid reports whether s is a known status.
 func (s Status) Valid() bool {
@@ -66,6 +67,10 @@ var transitions = map[edge]actors{
 	{StatusReview, StatusDone}:       byAny,
 	{StatusFailed, StatusTodo}:       byAny,
 	{StatusDone, StatusTodo}:         byAny,
+	{StatusBacklog, StatusArchived}:  byHuman, // park
+	{StatusFailed, StatusArchived}:   byHuman,
+	{StatusArchived, StatusBacklog}:  byHuman, // unpark
+	{StatusArchived, StatusTodo}:     byHuman,
 	{StatusCancelled, StatusBacklog}: byHuman, // revive
 	{StatusCancelled, StatusTodo}:    byHuman, // revive
 }
@@ -73,7 +78,7 @@ var transitions = map[edge]actors{
 // ValidateTransition reports whether actor may move a task from -> to.
 func ValidateTransition(from, to Status, actor Actor) error {
 	if to == StatusCancelled {
-		if from == StatusDone || from == StatusCancelled || !from.Valid() {
+		if from == StatusDone || from == StatusCancelled || from == StatusArchived || !from.Valid() {
 			return fmt.Errorf("illegal status transition: %s -> %s", from, to)
 		}
 		if actor != ActorHuman {

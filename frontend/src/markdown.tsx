@@ -2,7 +2,7 @@ import {createContext, lazy, Suspense, useRef, useState} from 'react'
 import {ActionIcon, Box, Popover, SegmentedControl, Textarea, Tooltip, Typography} from '@mantine/core'
 import {Button, Group, Stack, Text} from './ui'
 import {IconBold, IconCode, IconItalic, IconLink, IconList, IconListCheck} from '@tabler/icons-react'
-import {Complete, SaveAttachment, ShowError} from '../wailsjs/go/ui/App'
+import {Complete, SaveAttachment, SaveClipboardImage, ShowError} from '../wailsjs/go/ui/App'
 import {core} from '../wailsjs/go/models'
 import {escapeRe, load, useKeyPrefix} from './paletteCache'
 import type {Nav} from './components'
@@ -100,20 +100,25 @@ export function MarkdownEditor({value, onChange, onSubmit, submitLabel = 'Send',
         setTrig(null)
         t?.focus()
     }
-    const upload = (files: File[]) => files.filter(f => f.type.startsWith('image/')).forEach(f => {
+    const place = (save: () => Promise<string>) => {
         setPending(n => n + 1)
         const tok = `![Uploading…](#${++uploads})`
         const t = ref.current
         const at = t ? t.selectionStart : cur.current.length
         onChange(cur.current.slice(0, at) + tok + cur.current.slice(at))
         const done = (s: string) => onChange(cur.current.replace(tok, s))
-        toBase64(f).then(b => SaveAttachment(attachKey, f.name || 'image.' + f.type.split('/')[1], b))
-            .then(p => done(`![image](${p})`), e => { done(''); ShowError(String(e)) })
+        save().then(p => done(`![image](${p})`), e => { done(''); ShowError(String(e)) })
             .finally(() => setPending(n => n - 1))
-    })
+    }
+    const upload = (files: File[]) => files.filter(f => f.type.startsWith('image/')).forEach(f =>
+        place(() => toBase64(f).then(b => SaveAttachment(attachKey, f.name || 'image.' + f.type.split('/')[1].split('+')[0], b))))
     const onPaste = (e: React.ClipboardEvent) => {
-        const files = [...e.clipboardData.items].filter(i => i.type.startsWith('image/')).flatMap(i => i.getAsFile() ?? [])
-        if (files.length) { e.preventDefault(); upload(files) }
+        // Finder-copied files may appear only in .files (no usable item), so fall back to it.
+        let files = [...e.clipboardData.items].filter(i => i.type.startsWith('image/')).flatMap(i => i.getAsFile() ?? [])
+        if (!files.length) files = [...e.clipboardData.files]
+        if (files.length) { e.preventDefault(); upload(files); return }
+        // WebKit reports an image-only clipboard as "Files" but hands the paste event no data; read it natively.
+        if (e.clipboardData.types.includes('Files')) { e.preventDefault(); place(() => SaveClipboardImage(attachKey)) }
     }
     const onDrop = (e: React.DragEvent) => {
         setOver(false)

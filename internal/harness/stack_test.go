@@ -119,7 +119,7 @@ func TestStack(t *testing.T) {
 
 	// A dirty tree is refused.
 	os.WriteFile(filepath.Join(bWT, "b.txt"), []byte("edited"), 0o644)
-	if err := Restack(db, get()); err == nil || !strings.Contains(err.Error(), "uncommitted") {
+	if err := Restack(db, get()); err == nil || !strings.Contains(err.Error(), "uncommitted") || !strings.Contains(err.Error(), "b.txt") {
 		t.Fatalf("dirty: %v", err)
 	}
 	git(t, bWT, "checkout", "--", "b.txt")
@@ -142,5 +142,17 @@ func TestStack(t *testing.T) {
 	restack()
 	if gitOut(bWT, "rev-parse", "HEAD") != h {
 		t.Fatal("restack after merge moved the branch again")
+	}
+}
+
+func TestDirtyError(t *testing.T) {
+	e := dirtyError("M bun.lock\n M web/package-lock.json").Error()
+	for _, want := range []string{"bun.lock", "package-lock.json", "`bun install`", "`npm install`", "reply yes"} {
+		if !strings.Contains(e, want) {
+			t.Errorf("missing %q in %s", want, e)
+		}
+	}
+	if e := dirtyError("M main.go").Error(); strings.Contains(e, "reply yes") {
+		t.Errorf("offered discard for non-lockfile: %s", e)
 	}
 }

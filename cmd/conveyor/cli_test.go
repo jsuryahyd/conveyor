@@ -373,6 +373,7 @@ func TestEpicAuditCLI(t *testing.T) {
 	os.MkdirAll(cwd, 0o755)
 	hookEvent := func(event, payload string) string {
 		c := exec.Command(bin, "--home", home, "hook", event)
+		c.Env = append(os.Environ(), "CONVEYOR_TERMINAL=1") // the hook only records sessions Conveyor opened
 		c.Stdin = strings.NewReader(payload)
 		b, err := c.CombinedOutput()
 		if err != nil {
